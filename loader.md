@@ -1,19 +1,28 @@
--- [[ YorozLua - Rivals Hub (Voidspam + Ragebot Peek Fix) ]] --
+-- [[ YorozLua - Rivals Hub (Full PC + Mobile Support | Config List System + Time Ragebot + All Features) ]] --
 
-task.wait(1)
+local safeCloneRef = (typeof(cloneref) == "function") and cloneref or function(obj) return obj end
+local env = (typeof(getgenv) == "function") and getgenv() or _G
 
-local repS = cloneref(game:GetService("ReplicatedStorage"))
-local plrs = cloneref(game:GetService("Players"))
-local runS = cloneref(game:GetService("RunService"))
-local ws = cloneref(game:GetService("Workspace"))
-local HttpService = game:GetService("HttpService")
-local UserInputService = game:GetService("UserInputService")
+local repS = safeCloneRef(game:GetService("ReplicatedStorage"))
+local plrs = safeCloneRef(game:GetService("Players"))
+local runS = safeCloneRef(game:GetService("RunService"))
+local ws = safeCloneRef(game:GetService("Workspace"))
+local HttpService = safeCloneRef(game:GetService("HttpService"))
+local UserInputService = safeCloneRef(game:GetService("UserInputService"))
+local CoreGui = safeCloneRef(game:GetService("CoreGui"))
+
 local lplr = plrs.LocalPlayer
+if not lplr then
+    plrs:GetPropertyChangedSignal("LocalPlayer"):Wait()
+    lplr = plrs.LocalPlayer
+end
 
--- ==================== SYSTEM KONFIGURACJI (CFG) ====================
-local CFG_PATH = "yorozlua/rivals/cfgs/settings.json"
+-- ==================== SYSTEM KONFIGURACJI (CFG LIST) ====================
+local CFG_DIR = "yorozlua/rivals/cfgs"
+local selectedConfigName = "RageCfg"
+env.MemoryConfigs = env.MemoryConfigs or {}
 
-getgenv().Config = {
+env.Config = env.Config or {
     Enabled = false,
     TriggerbotEnabled = false,
     UndergroundEnabled = false,
@@ -21,8 +30,14 @@ getgenv().Config = {
     RagebotStatusEnabled = false,
     StatusFont = "GothamBold",
     VoidspamEnabled = false,
+    AntiAimEnabled = false,
+    AntiAimMode = "Right 90°",
+    ThirdPersonEnabled = false,
+    ChinaHatEnabled = false,
     TimeInVoid = 0.5,
-    VoidPositionY = -14512312,
+    RagebotAttackTime = 0.25,
+    VoidNegY = -10000000000000,
+    VoidPosY = 100000000000,
     FireRate = 0.0005,
     WeaponSlot = "Primary",
     EmoteID = 83194012641579,
@@ -41,31 +56,218 @@ getgenv().Config = {
     DeathDropThreshold = -5.5,
     MinBoundsY = 0,
     MaxBoundsY = 200,
-    MaxDistanceFromTarget = 25,
-    cameraStretch = false,
-    stretchX = 100,
-    stretchY = 100,
+    MaxDistanceFromTarget = math.huge,
+    Keybinds = {},
 }
 
-getgenv().ChinaHatSettings = {
-    enabled = false, 
-    hatColor = Color3.fromRGB(255, 105, 180), 
+if env.Config.RagebotAttackTime == nil then
+    env.Config.RagebotAttackTime = 0.25
+end
+if env.Config.ChinaHatEnabled == nil then
+    env.Config.ChinaHatEnabled = false
+end
+env.Config.MaxDistanceFromTarget = math.huge
+env.Config.Keybinds = env.Config.Keybinds or {}
+
+env.ChinaHatSettings = env.ChinaHatSettings or {
+    enabled = env.Config.ChinaHatEnabled,
+    hatColor = Color3.fromRGB(255, 105, 180),
 }
 
-local underRef, stretchRef, voidspamRef, statusRef
+local underRef, thirdPersonRef, voidspamRef, statusRef, aaRef, chinaRef, triggersRef, rageRef
 local currentRageTargetName = nil
+local currentPhaseText = "IDLE"
+local aaJitterFlip = false
+local toggleRegistry = {}
+local waitingKeybindFor = nil
+local keybindPopup = nil
+
+local function sanitizeCfgName(rawName)
+    local cleaned = tostring(rawName or ""):gsub("%.json$", ""):gsub("[^%w_%-]", "")
+    if cleaned == "" then
+        cleaned = "default"
+    end
+    return cleaned
+end
+
+local function getCfgFilePath(cfgName)
+    return CFG_DIR .. "/" .. sanitizeCfgName(cfgName) .. ".json"
+end
+
+local function ensureCfgFolders()
+    pcall(function()
+        if typeof(isfolder) == "function" and typeof(makefolder) == "function" then
+            if not isfolder("yorozlua") then makefolder("yorozlua") end
+            if not isfolder("yorozlua/rivals") then makefolder("yorozlua/rivals") end
+            if not isfolder(CFG_DIR) then makefolder(CFG_DIR) end
+        end
+    end)
+end
+
+local function buildSerializableConfig()
+    local copy = {}
+    for k, v in pairs(env.Config) do
+        if k == "MaxDistanceFromTarget" then
+            copy[k] = "INF"
+        else
+            copy[k] = v
+        end
+    end
+    copy.ChinaHatEnabled = env.ChinaHatSettings.enabled
+    return copy
+end
+
+local function saveConfig(cfgName)
+    local name = sanitizeCfgName(cfgName or selectedConfigName)
+    selectedConfigName = name
+
+    local payload = buildSerializableConfig()
+    local okJson, json = pcall(function()
+        return HttpService:JSONEncode(payload)
+    end)
+    if not okJson or not json then return end
+
+    env.MemoryConfigs[name] = json
+
+    pcall(function()
+        if typeof(writefile) ~= "function" then return end
+        ensureCfgFolders()
+        writefile(getCfgFilePath(name), json)
+    end)
+end
+
+local function listAllConfigs()
+    local found = {}
+    local seen = {}
+
+    for memName, _ in pairs(env.MemoryConfigs) do
+        local clean = sanitizeCfgName(memName)
+        if not seen[clean] then
+            seen[clean] = true
+            table.insert(found, clean)
+        end
+    end
+
+    pcall(function()
+        if typeof(listfiles) == "function" then
+            ensureCfgFolders()
+            local files = listfiles(CFG_DIR)
+            for _, fullPath in ipairs(files) do
+                local fileName = tostring(fullPath):match("([^/\\]+)$") or ""
+                if fileName:lower():sub(-5) == ".json" then
+                    local clean = sanitizeCfgName(fileName:sub(1, -6))
+                    if not seen[clean] then
+                        seen[clean] = true
+                        table.insert(found, clean)
+                    end
+                end
+            end
+        end
+    end)
+
+    if #found == 0 then
+        table.insert(found, "RageCfg")
+    end
+
+    table.sort(found)
+    return found
+end
+
+local function deleteConfig(cfgName)
+    local name = sanitizeCfgName(cfgName)
+    env.MemoryConfigs[name] = nil
+    pcall(function()
+        if typeof(delfile) == "function" and typeof(isfile) == "function" then
+            local path = getCfgFilePath(name)
+            if isfile(path) then
+                delfile(path)
+            end
+        end
+    end)
+end
+
+-- Funkcja China Hat
+local function applyChinaHat(state)
+    env.ChinaHatSettings.enabled = state
+    env.Config.ChinaHatEnabled = state
+    pcall(function()
+        local character = lplr.Character
+        if not character then return end
+        if not state then
+            local existingHat = character:FindFirstChild("ChinaHatPart")
+            if existingHat then existingHat:Destroy() end
+        else
+            local head = character:FindFirstChild("Head")
+            if head and not character:FindFirstChild("ChinaHatPart") then
+                local Cone = Instance.new("Part")
+                Cone.Name = "ChinaHatPart"
+                Cone.Size = Vector3.new(1, 1, 1)
+                Cone.Material = Enum.Material.Neon
+                Cone.Transparency = 0.2
+                Cone.CanCollide = false
+                Cone.Color = env.ChinaHatSettings.hatColor
+
+                local Mesh = Instance.new("SpecialMesh")
+                Mesh.MeshType = Enum.MeshType.FileMesh
+                Mesh.MeshId = "rbxassetid://1033714"
+                Mesh.Scale = Vector3.new(1.7, 1.1, 1.7)
+                Mesh.Parent = Cone
+
+                local Weld = Instance.new("Weld")
+                Weld.Part0 = head
+                Weld.Part1 = Cone
+                Weld.C0 = CFrame.new(0, 0.9, 0)
+                Weld.Parent = Cone
+
+                Cone.Parent = character
+            end
+        end
+    end)
+end
+
+-- Funkcja Third Person (widok zza pleców postaci - PC i Mobile)
+local function applyThirdPerson(state)
+    pcall(function()
+        if state then
+            lplr.CameraMode = Enum.CameraMode.Classic
+            lplr.CameraMinZoomDistance = 8
+            lplr.CameraMaxZoomDistance = 12
+            local cam = ws.CurrentCamera
+            local char = lplr.Character
+            local root = char and char:FindFirstChild("HumanoidRootPart")
+            if cam and root then
+                cam.CameraType = Enum.CameraType.Custom
+                cam.CFrame = CFrame.lookAt(
+                    root.Position - root.CFrame.LookVector * 10 + Vector3.new(0, 3, 0),
+                    root.Position + Vector3.new(0, 1.5, 0)
+                )
+            end
+        else
+            lplr.CameraMinZoomDistance = 0.5
+            lplr.CameraMaxZoomDistance = 400
+            local cam = ws.CurrentCamera
+            if cam then
+                cam.CameraType = Enum.CameraType.Custom
+            end
+        end
+    end)
+end
 
 runS.RenderStepped:Connect(function()
-    if getgenv().Config.cameraStretch then
-        workspace.CurrentCamera.CFrame = workspace.CurrentCamera.CFrame * CFrame.new(
-            0, 0, 0,
-            getgenv().Config.stretchX/100, 0, 0,
-            0, getgenv().Config.stretchY/100, 0,
-            0, 0, 1
-        )
+    if env.Config.ThirdPersonEnabled then
+        pcall(function()
+            if lplr.CameraMode ~= Enum.CameraMode.Classic then
+                lplr.CameraMode = Enum.CameraMode.Classic
+            end
+            if lplr.CameraMaxZoomDistance < 8 then
+                lplr.CameraMinZoomDistance = 8
+                lplr.CameraMaxZoomDistance = 12
+            end
+        end)
     end
 end)
 
+-- Funkcja do odtwarzania animacji / tańców po ID
 local activeAnimationTrack = nil
 local function playCustomEmote(animId)
     pcall(function()
@@ -82,13 +284,14 @@ local function playCustomEmote(animId)
 
         local anim = Instance.new("Animation")
         anim.AnimationId = "rbxassetid://" .. tostring(animId)
-        
+
         activeAnimationTrack = animator:LoadAnimation(anim)
         activeAnimationTrack.Priority = Enum.AnimationPriority.Action
         activeAnimationTrack:Play()
     end)
 end
 
+-- Funkcja zarządzająca niewidzialnością postaci przy Ragebocie
 local function setCharacterInvisible(state)
     pcall(function()
         local char = lplr.Character
@@ -103,58 +306,142 @@ local function setCharacterInvisible(state)
     end)
 end
 
-local function saveConfig()
-    pcall(function()
-        if not isfolder or not writefile then return end
-        if not isfolder("yorozlua") then makefolder("yorozlua") end
-        if not isfolder("yorozlua/rivals") then makefolder("yorozlua/rivals") end
-        if not isfolder("yorozlua/rivals/cfgs") then makefolder("yorozlua/rivals/cfgs") end
-        
-        local json = HttpService:JSONEncode(getgenv().Config)
-        writefile(CFG_PATH, json)
-    end)
+local function getAntiAimAngle()
+    local mode = env.Config.AntiAimMode
+    if mode == "Left 90°" then
+        return math.rad(-90)
+    elseif mode == "Jitter 90°" then
+        aaJitterFlip = not aaJitterFlip
+        return math.rad(aaJitterFlip and 90 or -90)
+    else
+        return math.rad(90)
+    end
 end
 
 local util, enum, FighterController, SpectateController
 pcall(function()
-    util = require(repS.Modules.Utility)
-    enum = require(repS.Modules.EnumLibrary)
-    FighterController = require(lplr.PlayerScripts.Controllers.FighterController)
-    SpectateController = require(lplr.PlayerScripts.Controllers:WaitForChild("SpectateController"))
+    local modulesFolder = repS:FindFirstChild("Modules")
+    if modulesFolder then
+        if modulesFolder:FindFirstChild("Utility") then
+            util = require(modulesFolder.Utility)
+        end
+        if modulesFolder:FindFirstChild("EnumLibrary") then
+            enum = require(modulesFolder.EnumLibrary)
+        end
+    end
+
+    local playerScripts = lplr:FindFirstChild("PlayerScripts")
+    local controllersFolder = playerScripts and playerScripts:FindFirstChild("Controllers")
+    if controllersFolder then
+        if controllersFolder:FindFirstChild("FighterController") then
+            FighterController = require(controllersFolder.FighterController)
+        end
+        if controllersFolder:FindFirstChild("SpectateController") then
+            SpectateController = require(controllersFolder.SpectateController)
+        end
+    end
 end)
 
 local slots = { Primary = 1, Secondary = 2, Melee = 3 }
 local function getSlotNumber()
-    return slots[getgenv().Config.WeaponSlot] or 1
+    return slots[env.Config.WeaponSlot] or 1
 end
 
--- ==================== TWORZENIE GUI ====================
-local playerGui = lplr:WaitForChild("PlayerGui")
-if playerGui:FindFirstChild("SmallVoidGui") then
-    playerGui.SmallVoidGui:Destroy()
+-- Uniwersalny drag dla PC (Mouse) i Mobile (Touch)
+local function makeDraggable(dragHandle, targetFrame)
+    local dragging = false
+    local activeInput = nil
+    local dragStart = nil
+    local startPos = nil
+
+    dragHandle.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            activeInput = input
+            dragStart = input.Position
+            startPos = targetFrame.Position
+        end
+    end)
+
+    UserInputService.InputChanged:Connect(function(input)
+        if dragging and input == activeInput and dragStart and startPos then
+            if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+                local delta = input.Position - dragStart
+                targetFrame.Position = UDim2.new(
+                    startPos.X.Scale,
+                    startPos.X.Offset + delta.X,
+                    startPos.Y.Scale,
+                    startPos.Y.Offset + delta.Y
+                )
+            end
+        end
+    end)
+
+    UserInputService.InputEnded:Connect(function(input)
+        if input == activeInput then
+            dragging = false
+            activeInput = nil
+        end
+    end)
 end
-if playerGui:FindFirstChild("YorozKeyUI") then
-    playerGui.YorozKeyUI:Destroy()
+
+-- ==================== TWORZENIE GUI (PC + MOBILE) ====================
+local function getGuiParent()
+    local target = nil
+    pcall(function()
+        if typeof(gethui) == "function" then
+            target = gethui()
+        end
+    end)
+    if not target then
+        pcall(function()
+            target = CoreGui
+        end)
+    end
+    if not target then
+        target = lplr:FindFirstChildOfClass("PlayerGui") or lplr:WaitForChild("PlayerGui", 10)
+    end
+    return target
 end
-if playerGui:FindFirstChild("YorozLuaUI") then
-    playerGui.YorozLuaUI:Destroy()
+
+local guiParent = getGuiParent()
+
+local function cleanupOldGui(container)
+    if not container then return end
+    for _, name in ipairs({ "SmallVoidGui", "YorozKeyUI", "YorozLuaUI" }) do
+        local old = container:FindFirstChild(name)
+        if old then
+            pcall(function() old:Destroy() end)
+        end
+    end
 end
+
+cleanupOldGui(guiParent)
+pcall(function()
+    local pg = lplr:FindFirstChildOfClass("PlayerGui")
+    if pg and pg ~= guiParent then
+        cleanupOldGui(pg)
+    end
+end)
 
 local screenGui = Instance.new("ScreenGui")
 screenGui.Name = "YorozLuaUI"
 screenGui.ResetOnSpawn = false
-screenGui.Parent = playerGui
+screenGui.IgnoreGuiInset = true
+screenGui.DisplayOrder = 9999
+screenGui.Parent = guiParent
 
+-- Napis statusu Ragebota na ekranie (środek, trochę niżej)
 local statusLabel = Instance.new("TextLabel")
 statusLabel.Name = "RagebotStatusLabel"
-statusLabel.Size = UDim2.new(0, 420, 0, 34)
+statusLabel.Size = UDim2.new(0, 480, 0, 34)
 statusLabel.AnchorPoint = Vector2.new(0.5, 0.5)
 statusLabel.Position = UDim2.new(0.5, 0, 0.64, 0)
 statusLabel.BackgroundTransparency = 1
 statusLabel.TextColor3 = Color3.fromRGB(0, 220, 255)
 statusLabel.TextStrokeColor3 = Color3.fromRGB(10, 10, 14)
 statusLabel.TextStrokeTransparency = 0.25
-statusLabel.Font = Enum.Font[getgenv().Config.StatusFont] or Enum.Font.GothamBold
+statusLabel.Font = Enum.Font[env.Config.StatusFont] or Enum.Font.GothamBold
 statusLabel.TextSize = 18
 statusLabel.Text = ""
 statusLabel.Visible = false
@@ -169,30 +456,30 @@ local fontList = {
     "SciFi",
     "RobotoMono",
 }
-local currentFontIndex = table.find(fontList, getgenv().Config.StatusFont) or 1
+local currentFontIndex = table.find(fontList, env.Config.StatusFont) or 1
 
 local function applyStatusFont(fontName)
     local chosenFont = Enum.Font[fontName] or Enum.Font.GothamBold
-    getgenv().Config.StatusFont = chosenFont.Name
+    env.Config.StatusFont = chosenFont.Name
     statusLabel.Font = chosenFont
 end
 
 local function updateRagebotStatusHUD()
-    local shouldShow = getgenv().Config.RagebotEnabled and getgenv().Config.RagebotStatusEnabled
+    local shouldShow = env.Config.RagebotEnabled and env.Config.RagebotStatusEnabled
     statusLabel.Visible = shouldShow
     if not shouldShow then return end
 
     if currentRageTargetName and currentRageTargetName ~= "" then
-        statusLabel.Text = "Ragebot: attacking " .. currentRageTargetName
+        statusLabel.Text = "Ragebot: attacking " .. currentRageTargetName .. " [" .. currentPhaseText .. "]"
     else
-        statusLabel.Text = "Ragebot: searching target"
+        statusLabel.Text = "Ragebot: searching target [" .. currentPhaseText .. "]"
     end
 end
 
 local toggleBtn = Instance.new("TextButton")
 toggleBtn.Name = "ToggleMenuButton"
-toggleBtn.Size = UDim2.new(0, 75, 0, 45)
-toggleBtn.Position = UDim2.new(0.5, -37.5, 0, 15)
+toggleBtn.Size = UDim2.new(0, 84, 0, 44)
+toggleBtn.Position = UDim2.new(0.5, -42, 0, 24)
 toggleBtn.BackgroundColor3 = Color3.fromRGB(25, 25, 30)
 toggleBtn.BorderColor3 = Color3.fromRGB(60, 60, 70)
 toggleBtn.TextColor3 = Color3.fromRGB(0, 220, 255)
@@ -211,17 +498,98 @@ toggleStroke.Color = Color3.fromRGB(0, 220, 255)
 toggleStroke.Transparency = 0.5
 toggleStroke.Parent = toggleBtn
 
+-- Mobilny / pływający szybki przycisk dla zbindanej opcji (działa na ekranie dotykowym i PC)
+local mobileQuickBtn = Instance.new("TextButton")
+mobileQuickBtn.Name = "MobileQuickBindBtn"
+mobileQuickBtn.Size = UDim2.new(0, 110, 0, 38)
+mobileQuickBtn.Position = UDim2.new(0.82, 0, 0.25, 0)
+mobileQuickBtn.BackgroundColor3 = Color3.fromRGB(22, 22, 28)
+mobileQuickBtn.TextColor3 = Color3.fromRGB(0, 220, 255)
+mobileQuickBtn.Text = "Quick: None"
+mobileQuickBtn.Font = Enum.Font.GothamBold
+mobileQuickBtn.TextSize = 12
+mobileQuickBtn.Visible = false
+mobileQuickBtn.Active = true
+mobileQuickBtn.ZIndex = 998
+mobileQuickBtn.Parent = screenGui
+
+local mqCorner = Instance.new("UICorner")
+mqCorner.CornerRadius = UDim.new(0, 8)
+mqCorner.Parent = mobileQuickBtn
+
+local mqStroke = Instance.new("UIStroke")
+mqStroke.Color = Color3.fromRGB(0, 220, 255)
+mqStroke.Transparency = 0.45
+mqStroke.Parent = mobileQuickBtn
+
+makeDraggable(mobileQuickBtn, mobileQuickBtn)
+
+local quickBoundOptionKey = nil
+
+local function refreshMobileQuickButton()
+    if not quickBoundOptionKey or not toggleRegistry[quickBoundOptionKey] then
+        mobileQuickBtn.Visible = false
+        return
+    end
+    local reg = toggleRegistry[quickBoundOptionKey]
+    local entry = env.Config.Keybinds[quickBoundOptionKey]
+    local mode = entry and entry.Mode or "Toggle"
+    mobileQuickBtn.Visible = true
+    mobileQuickBtn.Text = reg.Label .. " (" .. string.sub(mode, 1, 1) .. ")"
+    if reg.GetState() then
+        mobileQuickBtn.BackgroundColor3 = Color3.fromRGB(0, 140, 175)
+        mobileQuickBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    else
+        mobileQuickBtn.BackgroundColor3 = Color3.fromRGB(22, 22, 28)
+        mobileQuickBtn.TextColor3 = Color3.fromRGB(0, 220, 255)
+    end
+end
+
+mobileQuickBtn.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        if not quickBoundOptionKey then return end
+        local reg = toggleRegistry[quickBoundOptionKey]
+        local entry = env.Config.Keybinds[quickBoundOptionKey]
+        if not reg or not entry then return end
+        local mode = entry.Mode or "Toggle"
+        if mode == "Toggle" then
+            reg.SetState(not reg.GetState())
+            saveConfig(selectedConfigName)
+        elseif mode == "Hold" or mode == "Always" then
+            reg.SetState(true)
+        end
+        refreshMobileQuickButton()
+    end
+end)
+
+mobileQuickBtn.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        if not quickBoundOptionKey then return end
+        local reg = toggleRegistry[quickBoundOptionKey]
+        local entry = env.Config.Keybinds[quickBoundOptionKey]
+        if reg and entry and (entry.Mode or "Toggle") == "Hold" then
+            reg.SetState(false)
+            refreshMobileQuickButton()
+        end
+    end
+end)
+
 local mainFrame = Instance.new("Frame")
 mainFrame.Name = "MainFrame"
-mainFrame.Size = UDim2.new(0, 480, 0, 340)
-mainFrame.Position = UDim2.new(0.5, -240, 0.5, -170)
+mainFrame.Size = UDim2.new(0.92, 0, 0.78, 0)
+mainFrame.Position = UDim2.new(0.5, 0, 0.52, 0)
+mainFrame.AnchorPoint = Vector2.new(0.5, 0.5)
 mainFrame.BackgroundColor3 = Color3.fromRGB(18, 18, 22)
 mainFrame.BorderSizePixel = 0
 mainFrame.Visible = true
 mainFrame.Active = true
-mainFrame.Draggable = true
 mainFrame.ZIndex = 100
 mainFrame.Parent = screenGui
+
+local mainSizeConstraint = Instance.new("UISizeConstraint")
+mainSizeConstraint.MinSize = Vector2.new(320, 230)
+mainSizeConstraint.MaxSize = Vector2.new(520, 355)
+mainSizeConstraint.Parent = mainFrame
 
 local mainCorner = Instance.new("UICorner")
 mainCorner.CornerRadius = UDim.new(0, 10)
@@ -236,17 +604,21 @@ local topBar = Instance.new("Frame")
 topBar.Size = UDim2.new(1, 0, 0, 38)
 topBar.BackgroundColor3 = Color3.fromRGB(24, 24, 30)
 topBar.BorderSizePixel = 0
+topBar.Active = true
 topBar.ZIndex = 101
 topBar.Parent = mainFrame
 
+makeDraggable(topBar, mainFrame)
+
 local titleText = Instance.new("TextLabel")
 titleText.Size = UDim2.new(1, -50, 1, 0)
-titleText.Position = UDim2.new(0, 15, 0, 0)
+titleText.Position = UDim2.new(0, 14, 0, 0)
 titleText.BackgroundTransparency = 1
 titleText.TextColor3 = Color3.fromRGB(255, 255, 255)
 titleText.Text = "YorozLua Hub | Rivals"
 titleText.Font = Enum.Font.GothamBold
 titleText.TextSize = 14
+titleText.TextTruncate = Enum.TextTruncate.AtEnd
 titleText.TextXAlignment = Enum.TextXAlignment.Left
 titleText.ZIndex = 102
 titleText.Parent = topBar
@@ -265,19 +637,290 @@ closeButton.Parent = topBar
 closeButton.MouseButton1Click:Connect(function() mainFrame.Visible = false end)
 toggleBtn.MouseButton1Click:Connect(function() mainFrame.Visible = not mainFrame.Visible end)
 
+-- ==================== SYSTEM KEYBINDÓW (PC + MOBILE | HOLD / TOGGLE / ALWAYS) ====================
+local function ensureBindEntry(optionKey)
+    if not env.Config.Keybinds then
+        env.Config.Keybinds = {}
+    end
+    if not env.Config.Keybinds[optionKey] then
+        env.Config.Keybinds[optionKey] = {
+            Key = "None",
+            Mode = "Toggle",
+        }
+    end
+    return env.Config.Keybinds[optionKey]
+end
+
+local bindModes = {"Toggle", "Hold", "Always"}
+
+keybindPopup = Instance.new("Frame")
+keybindPopup.Name = "KeybindPopup"
+keybindPopup.Size = UDim2.new(0, 246, 0, 174)
+keybindPopup.Position = UDim2.new(0.5, -123, 0.5, -87)
+keybindPopup.BackgroundColor3 = Color3.fromRGB(22, 22, 28)
+keybindPopup.BorderSizePixel = 0
+keybindPopup.Visible = false
+keybindPopup.Active = true
+keybindPopup.ZIndex = 500
+keybindPopup.Parent = screenGui
+
+local kpCorner = Instance.new("UICorner")
+kpCorner.CornerRadius = UDim.new(0, 8)
+kpCorner.Parent = keybindPopup
+
+local kpStroke = Instance.new("UIStroke")
+kpStroke.Color = Color3.fromRGB(0, 220, 255)
+kpStroke.Thickness = 1.2
+kpStroke.Parent = keybindPopup
+
+local kpTitleBar = Instance.new("Frame")
+kpTitleBar.Size = UDim2.new(1, 0, 0, 30)
+kpTitleBar.BackgroundTransparency = 1
+kpTitleBar.Active = true
+kpTitleBar.ZIndex = 501
+kpTitleBar.Parent = keybindPopup
+makeDraggable(kpTitleBar, keybindPopup)
+
+local kpTitle = Instance.new("TextLabel")
+kpTitle.Size = UDim2.new(1, -30, 1, 0)
+kpTitle.Position = UDim2.new(0, 10, 0, 0)
+kpTitle.BackgroundTransparency = 1
+kpTitle.Text = "Keybind: Option"
+kpTitle.TextColor3 = Color3.fromRGB(255, 255, 255)
+kpTitle.Font = Enum.Font.GothamBold
+kpTitle.TextSize = 12
+kpTitle.TextXAlignment = Enum.TextXAlignment.Left
+kpTitle.ZIndex = 502
+kpTitle.Parent = kpTitleBar
+
+local kpClose = Instance.new("TextButton")
+kpClose.Size = UDim2.new(0, 26, 0, 26)
+kpClose.Position = UDim2.new(1, -28, 0, 2)
+kpClose.BackgroundTransparency = 1
+kpClose.Text = "✕"
+kpClose.TextColor3 = Color3.fromRGB(180, 180, 180)
+kpClose.Font = Enum.Font.GothamBold
+kpClose.TextSize = 12
+kpClose.ZIndex = 502
+kpClose.Parent = kpTitleBar
+
+local kpKeyBtn = Instance.new("TextButton")
+kpKeyBtn.Size = UDim2.new(1, -20, 0, 30)
+kpKeyBtn.Position = UDim2.new(0, 10, 0, 34)
+kpKeyBtn.BackgroundColor3 = Color3.fromRGB(32, 32, 42)
+kpKeyBtn.Text = "Key: None (PC Keyboard)"
+kpKeyBtn.TextColor3 = Color3.fromRGB(0, 220, 255)
+kpKeyBtn.Font = Enum.Font.GothamBold
+kpKeyBtn.TextSize = 12
+kpKeyBtn.ZIndex = 501
+kpKeyBtn.Parent = keybindPopup
+
+local kpKeyCorner = Instance.new("UICorner")
+kpKeyCorner.CornerRadius = UDim.new(0, 6)
+kpKeyCorner.Parent = kpKeyBtn
+
+local kpModeBtn = Instance.new("TextButton")
+kpModeBtn.Size = UDim2.new(1, -20, 0, 30)
+kpModeBtn.Position = UDim2.new(0, 10, 0, 70)
+kpModeBtn.BackgroundColor3 = Color3.fromRGB(32, 32, 42)
+kpModeBtn.Text = "Mode: Toggle"
+kpModeBtn.TextColor3 = Color3.fromRGB(220, 220, 230)
+kpModeBtn.Font = Enum.Font.GothamBold
+kpModeBtn.TextSize = 12
+kpModeBtn.ZIndex = 501
+kpModeBtn.Parent = keybindPopup
+
+local kpModeCorner = Instance.new("UICorner")
+kpModeCorner.CornerRadius = UDim.new(0, 6)
+kpModeCorner.Parent = kpModeBtn
+
+local kpMobileBtn = Instance.new("TextButton")
+kpMobileBtn.Size = UDim2.new(1, -20, 0, 30)
+kpMobileBtn.Position = UDim2.new(0, 10, 0, 106)
+kpMobileBtn.BackgroundColor3 = Color3.fromRGB(28, 36, 46)
+kpMobileBtn.Text = "📱 Pin Mobile Quick Button"
+kpMobileBtn.TextColor3 = Color3.fromRGB(0, 220, 255)
+kpMobileBtn.Font = Enum.Font.GothamBold
+kpMobileBtn.TextSize = 11
+kpMobileBtn.ZIndex = 501
+kpMobileBtn.Parent = keybindPopup
+
+local kpMobCorner = Instance.new("UICorner")
+kpMobCorner.CornerRadius = UDim.new(0, 6)
+kpMobCorner.Parent = kpMobileBtn
+
+local kpClearBtn = Instance.new("TextButton")
+kpClearBtn.Size = UDim2.new(1, -20, 0, 24)
+kpClearBtn.Position = UDim2.new(0, 10, 0, 142)
+kpClearBtn.BackgroundTransparency = 1
+kpClearBtn.Text = "Clear Keybind (Esc)"
+kpClearBtn.TextColor3 = Color3.fromRGB(150, 150, 165)
+kpClearBtn.Font = Enum.Font.GothamMedium
+kpClearBtn.TextSize = 11
+kpClearBtn.ZIndex = 501
+kpClearBtn.Parent = keybindPopup
+
+local activePopupOptionKey = nil
+
+local function refreshKeybindPopup()
+    if not activePopupOptionKey then return end
+    local entry = ensureBindEntry(activePopupOptionKey)
+    local reg = toggleRegistry[activePopupOptionKey]
+    kpTitle.Text = "Bind: " .. (reg and reg.Label or activePopupOptionKey)
+    if waitingKeybindFor == activePopupOptionKey then
+        kpKeyBtn.Text = "Press any key..."
+    else
+        kpKeyBtn.Text = "Key: " .. tostring(entry.Key or "None")
+    end
+    kpModeBtn.Text = "Mode: " .. tostring(entry.Mode or "Toggle")
+    kpMobileBtn.Text = (quickBoundOptionKey == activePopupOptionKey) and "📱 Unpin Mobile Button" or "📱 Pin Mobile Quick Button"
+end
+
+local function openKeybindPopupFor(optionKey)
+    activePopupOptionKey = optionKey
+    waitingKeybindFor = nil
+    refreshKeybindPopup()
+    keybindPopup.Visible = true
+end
+
+kpClose.MouseButton1Click:Connect(function()
+    waitingKeybindFor = nil
+    keybindPopup.Visible = false
+end)
+
+kpKeyBtn.MouseButton1Click:Connect(function()
+    if not activePopupOptionKey then return end
+    waitingKeybindFor = activePopupOptionKey
+    refreshKeybindPopup()
+end)
+
+kpModeBtn.MouseButton1Click:Connect(function()
+    if not activePopupOptionKey then return end
+    local entry = ensureBindEntry(activePopupOptionKey)
+    local idx = table.find(bindModes, entry.Mode) or 1
+    local nextMode = bindModes[(idx % #bindModes) + 1]
+    entry.Mode = nextMode
+    local reg = toggleRegistry[activePopupOptionKey]
+    if reg and reg.RefreshBindBadge then
+        reg.RefreshBindBadge()
+    end
+    if nextMode == "Always" and reg then
+        reg.SetState(true)
+    end
+    refreshMobileQuickButton()
+    refreshKeybindPopup()
+    saveConfig(selectedConfigName)
+end)
+
+kpMobileBtn.MouseButton1Click:Connect(function()
+    if not activePopupOptionKey then return end
+    if quickBoundOptionKey == activePopupOptionKey then
+        quickBoundOptionKey = nil
+    else
+        quickBoundOptionKey = activePopupOptionKey
+    end
+    refreshMobileQuickButton()
+    refreshKeybindPopup()
+end)
+
+kpClearBtn.MouseButton1Click:Connect(function()
+    if not activePopupOptionKey then return end
+    local entry = ensureBindEntry(activePopupOptionKey)
+    entry.Key = "None"
+    if quickBoundOptionKey == activePopupOptionKey then
+        quickBoundOptionKey = nil
+    end
+    waitingKeybindFor = nil
+    local reg = toggleRegistry[activePopupOptionKey]
+    if reg and reg.RefreshBindBadge then
+        reg.RefreshBindBadge()
+    end
+    refreshMobileQuickButton()
+    refreshKeybindPopup()
+    saveConfig(selectedConfigName)
+end)
+
 UserInputService.InputBegan:Connect(function(input, gameProcessed)
+    if waitingKeybindFor then
+        if input.UserInputType == Enum.UserInputType.Keyboard then
+            local entry = ensureBindEntry(waitingKeybindFor)
+            if input.KeyCode == Enum.KeyCode.Escape then
+                entry.Key = "None"
+            else
+                entry.Key = input.KeyCode.Name
+            end
+            local boundKey = waitingKeybindFor
+            waitingKeybindFor = nil
+            local reg = toggleRegistry[boundKey]
+            if reg and reg.RefreshBindBadge then
+                reg.RefreshBindBadge()
+            end
+            refreshKeybindPopup()
+            saveConfig(selectedConfigName)
+        end
+        return
+    end
+
     if not gameProcessed and input.KeyCode == Enum.KeyCode.RightShift then
         mainFrame.Visible = not mainFrame.Visible
+        return
+    end
+
+    if gameProcessed or input.UserInputType ~= Enum.UserInputType.Keyboard then
+        return
+    end
+
+    for optionKey, entry in pairs(env.Config.Keybinds or {}) do
+        if entry and entry.Key and entry.Key ~= "None" and input.KeyCode.Name == entry.Key then
+            local reg = toggleRegistry[optionKey]
+            if reg then
+                local mode = entry.Mode or "Toggle"
+                if mode == "Toggle" then
+                    reg.SetState(not reg.GetState())
+                    saveConfig(selectedConfigName)
+                elseif mode == "Hold" then
+                    reg.SetState(true)
+                elseif mode == "Always" then
+                    reg.SetState(true)
+                end
+                refreshMobileQuickButton()
+            end
+        end
+    end
+end)
+
+UserInputService.InputEnded:Connect(function(input, gameProcessed)
+    if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
+    for optionKey, entry in pairs(env.Config.Keybinds or {}) do
+        if entry and entry.Key and entry.Key ~= "None" and input.KeyCode.Name == entry.Key then
+            local reg = toggleRegistry[optionKey]
+            if reg and (entry.Mode or "Toggle") == "Hold" then
+                reg.SetState(false)
+                refreshMobileQuickButton()
+            end
+        end
+    end
+end)
+
+runS.Heartbeat:Connect(function()
+    for optionKey, entry in pairs(env.Config.Keybinds or {}) do
+        if entry and (entry.Mode or "Toggle") == "Always" then
+            local reg = toggleRegistry[optionKey]
+            if reg and not reg.GetState() then
+                reg.SetState(true)
+                refreshMobileQuickButton()
+            end
+        end
     end
 end)
 
 local tabListContainer = Instance.new("ScrollingFrame")
-tabListContainer.Size = UDim2.new(0, 130, 1, -48)
+tabListContainer.Size = UDim2.new(0, 126, 1, -48)
 tabListContainer.Position = UDim2.new(0, 6, 0, 44)
 tabListContainer.BackgroundColor3 = Color3.fromRGB(14, 14, 18)
 tabListContainer.BorderSizePixel = 0
-tabListContainer.CanvasSize = UDim2.new(0, 0, 0, 0)
-tabListContainer.ScrollBarThickness = 2
+tabListContainer.CanvasSize = UDim2.new(0, 0, 0, 260)
+tabListContainer.ScrollBarThickness = 3
 tabListContainer.ZIndex = 101
 tabListContainer.Parent = mainFrame
 
@@ -287,8 +930,8 @@ tabListLayout.Padding = UDim.new(0, 4)
 tabListLayout.Parent = tabListContainer
 
 local contentContainer = Instance.new("Frame")
-contentContainer.Size = UDim2.new(1, -146, 1, -48)
-contentContainer.Position = UDim2.new(0, 140, 0, 44)
+contentContainer.Size = UDim2.new(1, -142, 1, -48)
+contentContainer.Position = UDim2.new(0, 136, 0, 44)
 contentContainer.BackgroundColor3 = Color3.fromRGB(14, 14, 18)
 contentContainer.BorderSizePixel = 0
 contentContainer.ZIndex = 101
@@ -299,7 +942,7 @@ local firstTab = true
 
 local function addTab(name)
     local tabButton = Instance.new("TextButton")
-    tabButton.Size = UDim2.new(1, -8, 0, 32)
+    tabButton.Size = UDim2.new(1, -8, 0, 34)
     tabButton.BackgroundColor3 = Color3.fromRGB(20, 20, 26)
     tabButton.TextColor3 = Color3.fromRGB(170, 170, 180)
     tabButton.Text = " " .. name
@@ -317,8 +960,8 @@ local function addTab(name)
     tabContent.Size = UDim2.new(1, -10, 1, -10)
     tabContent.Position = UDim2.new(0, 5, 0, 5)
     tabContent.BackgroundTransparency = 1
-    tabContent.CanvasSize = UDim2.new(0, 0, 0, 1200)
-    tabContent.ScrollBarThickness = 3
+    tabContent.CanvasSize = UDim2.new(0, 0, 0, 900)
+    tabContent.ScrollBarThickness = 4
     tabContent.Visible = false
     tabContent.ZIndex = 102
     tabContent.Parent = contentContainer
@@ -327,6 +970,10 @@ local function addTab(name)
     cLayout.SortOrder = Enum.SortOrder.LayoutOrder
     cLayout.Padding = UDim.new(0, 8)
     cLayout.Parent = tabContent
+
+    cLayout:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
+        tabContent.CanvasSize = UDim2.new(0, 0, 0, cLayout.AbsoluteContentSize.Y + 24)
+    end)
 
     if firstTab then
         tabContent.Visible = true
@@ -350,89 +997,147 @@ local function addTab(name)
     return tabContent
 end
 
-local function addToggle(tab, text, defaultConfig, callback)
-    local toggleBtn = Instance.new("TextButton")
-    toggleBtn.Size = UDim2.new(1, -10, 0, 36)
-    toggleBtn.BackgroundColor3 = Color3.fromRGB(22, 22, 28)
-    toggleBtn.TextColor3 = Color3.fromRGB(220, 220, 230)
-    toggleBtn.Text = ""
-    toggleBtn.AutoButtonColor = false
-    toggleBtn.ZIndex = 103
-    toggleBtn.Parent = tab
+local function addToggle(tab, text, defaultConfig, callback, optionKey)
+    local bindId = optionKey or text
+    ensureBindEntry(bindId)
 
-    local tCorner = Instance.new("UICorner")
-    tCorner.CornerRadius = UDim.new(0, 6)
-    tCorner.Parent = toggleBtn
+    local rowFrame = Instance.new("Frame")
+    rowFrame.Size = UDim2.new(1, -8, 0, 38)
+    rowFrame.BackgroundColor3 = Color3.fromRGB(22, 22, 28)
+    rowFrame.BorderSizePixel = 0
+    rowFrame.ZIndex = 103
+    rowFrame.Parent = tab
+
+    local rCorner = Instance.new("UICorner")
+    rCorner.CornerRadius = UDim.new(0, 6)
+    rCorner.Parent = rowFrame
 
     local label = Instance.new("TextLabel")
-    label.Size = UDim2.new(1, -50, 1, 0)
-    label.Position = UDim2.new(0, 12, 0, 0)
+    label.Size = UDim2.new(1, -124, 1, 0)
+    label.Position = UDim2.new(0, 10, 0, 0)
     label.BackgroundTransparency = 1
     label.TextColor3 = Color3.fromRGB(220, 220, 230)
     label.Text = text
     label.Font = Enum.Font.GothamMedium
-    label.TextSize = 13
+    label.TextSize = 12
+    label.TextTruncate = Enum.TextTruncate.AtEnd
     label.TextXAlignment = Enum.TextXAlignment.Left
     label.ZIndex = 104
-    label.Parent = toggleBtn
+    label.Parent = rowFrame
 
-    local statusBox = Instance.new("Frame")
-    statusBox.Size = UDim2.new(0, 32, 0, 18)
-    statusBox.Position = UDim2.new(1, -40, 0.5, -9)
-    statusBox.BackgroundColor3 = Color3.fromRGB(45, 45, 55)
-    statusBox.ZIndex = 104
-    statusBox.Parent = toggleBtn
+    local bindBadge = Instance.new("TextButton")
+    bindBadge.Size = UDim2.new(0, 66, 0, 24)
+    bindBadge.Position = UDim2.new(1, -114, 0.5, -12)
+    bindBadge.BackgroundColor3 = Color3.fromRGB(30, 30, 40)
+    bindBadge.TextColor3 = Color3.fromRGB(0, 220, 255)
+    bindBadge.Text = "[Bind]"
+    bindBadge.Font = Enum.Font.Code
+    bindBadge.TextSize = 10
+    bindBadge.ZIndex = 105
+    bindBadge.Parent = rowFrame
+
+    local bCorner = Instance.new("UICorner")
+    bCorner.CornerRadius = UDim.new(0, 5)
+    bCorner.Parent = bindBadge
+
+    local function refreshBindBadge()
+        local entry = ensureBindEntry(bindId)
+        if entry.Mode == "Always" then
+            bindBadge.Text = "[ALWAYS]"
+        elseif entry.Key and entry.Key ~= "None" then
+            bindBadge.Text = "[" .. entry.Key .. ":" .. string.sub(entry.Mode or "Toggle", 1, 1) .. "]"
+        else
+            bindBadge.Text = "[Bind]"
+        end
+    end
+
+    local switchBtn = Instance.new("TextButton")
+    switchBtn.Size = UDim2.new(0, 38, 0, 22)
+    switchBtn.Position = UDim2.new(1, -44, 0.5, -11)
+    switchBtn.BackgroundColor3 = Color3.fromRGB(45, 45, 55)
+    switchBtn.Text = ""
+    switchBtn.AutoButtonColor = false
+    switchBtn.ZIndex = 105
+    switchBtn.Parent = rowFrame
 
     local sCorner = Instance.new("UICorner")
     sCorner.CornerRadius = UDim.new(1, 0)
-    sCorner.Parent = statusBox
+    sCorner.Parent = switchBtn
 
     local circle = Instance.new("Frame")
-    circle.Size = UDim2.new(0, 14, 0, 14)
-    circle.Position = UDim2.new(0, 2, 0.5, -7)
+    circle.Size = UDim2.new(0, 16, 0, 16)
+    circle.Position = UDim2.new(0, 3, 0.5, -8)
     circle.BackgroundColor3 = Color3.fromRGB(200, 200, 200)
-    circle.ZIndex = 105
-    circle.Parent = statusBox
+    circle.ZIndex = 106
+    circle.Parent = switchBtn
 
     local cCorner = Instance.new("UICorner")
     cCorner.CornerRadius = UDim.new(1, 0)
     cCorner.Parent = circle
 
     local enabled = defaultConfig
-    
+
     local function updateVisual(state)
         if state then
-            circle.Position = UDim2.new(1, -16, 0.5, -7)
+            circle.Position = UDim2.new(1, -19, 0.5, -8)
             circle.BackgroundColor3 = Color3.fromRGB(18, 18, 22)
-            statusBox.BackgroundColor3 = Color3.fromRGB(0, 220, 255)
+            switchBtn.BackgroundColor3 = Color3.fromRGB(0, 220, 255)
         else
-            circle.Position = UDim2.new(0, 2, 0.5, -7)
+            circle.Position = UDim2.new(0, 3, 0.5, -8)
             circle.BackgroundColor3 = Color3.fromRGB(200, 200, 200)
-            statusBox.BackgroundColor3 = Color3.fromRGB(45, 45, 55)
+            switchBtn.BackgroundColor3 = Color3.fromRGB(45, 45, 55)
+        end
+    end
+
+    local function setStateInternal(state)
+        enabled = state
+        updateVisual(enabled)
+        callback(enabled)
+        if quickBoundOptionKey == bindId then
+            refreshMobileQuickButton()
         end
     end
 
     updateVisual(enabled)
+    refreshBindBadge()
 
-    toggleBtn.MouseButton1Click:Connect(function()
-        enabled = not enabled
-        updateVisual(enabled)
-        callback(enabled)
-        saveConfig()
-    end)
-    
-    return {
-        SetState = function(state)
-            enabled = state
-            updateVisual(enabled)
-            callback(enabled)
+    local function toggleAction()
+        local entry = ensureBindEntry(bindId)
+        if entry.Mode == "Always" then
+            setStateInternal(true)
+        else
+            setStateInternal(not enabled)
         end
+        saveConfig(selectedConfigName)
+    end
+
+    switchBtn.MouseButton1Click:Connect(toggleAction)
+    bindBadge.MouseButton1Click:Connect(function()
+        openKeybindPopupFor(bindId)
+    end)
+
+    rowFrame.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton2 then
+            openKeybindPopupFor(bindId)
+        end
+    end)
+    bindBadge.MouseButton2Click:Connect(function()
+        openKeybindPopupFor(bindId)
+    end)
+
+    local api = {
+        Label = text,
+        SetState = setStateInternal,
+        GetState = function() return enabled end,
+        RefreshBindBadge = refreshBindBadge,
     }
+    toggleRegistry[bindId] = api
+    return api
 end
 
 local function addButton(tab, text, callback)
     local btn = Instance.new("TextButton")
-    btn.Size = UDim2.new(1, -10, 0, 36)
+    btn.Size = UDim2.new(1, -8, 0, 36)
     btn.BackgroundColor3 = Color3.fromRGB(30, 30, 40)
     btn.TextColor3 = Color3.fromRGB(0, 220, 255)
     btn.Text = text
@@ -458,48 +1163,107 @@ local tabVisuals = addTab("👑 Visuals")
 local tabHud = addTab("🖥️ Hud")
 local tabSettings = addTab("⚙️ Settings")
 
-local triggersRef, rageRef, chinaRef
-
-local rageSettingsFrame = Instance.new("ScrollingFrame")
-rageSettingsFrame.Size = UDim2.new(1, -10, 0, 85)
-rageSettingsFrame.BackgroundTransparency = 1
-rageSettingsFrame.Visible = getgenv().Config.RagebotEnabled
-rageSettingsFrame.ScrollBarThickness = 2
-rageSettingsFrame.CanvasSize = UDim2.new(0, 0, 0, 80)
+local rageSettingsFrame = Instance.new("Frame")
+rageSettingsFrame.Size = UDim2.new(1, -8, 0, 102)
+rageSettingsFrame.BackgroundColor3 = Color3.fromRGB(22, 22, 28)
+rageSettingsFrame.BorderSizePixel = 0
+rageSettingsFrame.Visible = env.Config.RagebotEnabled
+rageSettingsFrame.ZIndex = 103
 rageSettingsFrame.Parent = tabRage
 
-local rageLayout = Instance.new("UIListLayout")
-rageLayout.SortOrder = Enum.SortOrder.LayoutOrder
-rageLayout.Padding = UDim.new(0, 6)
-rageLayout.Parent = rageSettingsFrame
+local rsCorner = Instance.new("UICorner")
+rsCorner.CornerRadius = UDim.new(0, 6)
+rsCorner.Parent = rageSettingsFrame
 
 local rageLabel = Instance.new("TextLabel")
-rageLabel.Size = UDim2.new(1, 0, 0, 20)
+rageLabel.Size = UDim2.new(1, -12, 0, 20)
+rageLabel.Position = UDim2.new(0, 6, 0, 2)
 rageLabel.BackgroundTransparency = 1
-rageLabel.Text = "--- Rage Settings ---"
+rageLabel.Text = "--- Rage Settings (Range: INF) ---"
 rageLabel.TextColor3 = Color3.fromRGB(0, 220, 255)
 rageLabel.Font = Enum.Font.GothamBold
 rageLabel.TextSize = 12
+rageLabel.ZIndex = 104
 rageLabel.Parent = rageSettingsFrame
 
 local slotsList = {"Primary", "Secondary", "Melee"}
-local currentSlotIndex = table.find(slotsList, getgenv().Config.WeaponSlot) or 1
+local currentSlotIndex = table.find(slotsList, env.Config.WeaponSlot) or 1
 
-local weaponBtn = addButton(rageSettingsFrame, "Weapon: " .. getgenv().Config.WeaponSlot, function() end)
+local weaponBtn = Instance.new("TextButton")
+weaponBtn.Size = UDim2.new(1, -16, 0, 30)
+weaponBtn.Position = UDim2.new(0, 8, 0, 24)
+weaponBtn.BackgroundColor3 = Color3.fromRGB(30, 30, 40)
+weaponBtn.TextColor3 = Color3.fromRGB(0, 220, 255)
+weaponBtn.Text = "Weapon: " .. env.Config.WeaponSlot
+weaponBtn.Font = Enum.Font.GothamBold
+weaponBtn.TextSize = 12
+weaponBtn.AutoButtonColor = false
+weaponBtn.ZIndex = 104
+weaponBtn.Parent = rageSettingsFrame
+
+local wBtnCorner = Instance.new("UICorner")
+wBtnCorner.CornerRadius = UDim.new(0, 6)
+wBtnCorner.Parent = weaponBtn
 
 weaponBtn.MouseButton1Click:Connect(function()
     currentSlotIndex = currentSlotIndex % #slotsList + 1
     local newSlot = slotsList[currentSlotIndex]
-    getgenv().Config.WeaponSlot = newSlot
+    env.Config.WeaponSlot = newSlot
     weaponBtn.Text = "Weapon: " .. newSlot
-    saveConfig()
+    saveConfig(selectedConfigName)
+end)
+
+local rageTimeLabel = Instance.new("TextLabel")
+rageTimeLabel.Size = UDim2.new(0.65, -8, 0, 28)
+rageTimeLabel.Position = UDim2.new(0, 8, 0, 62)
+rageTimeLabel.BackgroundTransparency = 1
+rageTimeLabel.Text = "Time Ragebot (0.1 - 5): " .. tostring(env.Config.RagebotAttackTime)
+rageTimeLabel.TextColor3 = Color3.fromRGB(220, 220, 230)
+rageTimeLabel.Font = Enum.Font.GothamMedium
+rageTimeLabel.TextSize = 12
+rageTimeLabel.TextXAlignment = Enum.TextXAlignment.Left
+rageTimeLabel.ZIndex = 104
+rageTimeLabel.Parent = rageSettingsFrame
+
+local rageTimeBox = Instance.new("TextBox")
+rageTimeBox.Size = UDim2.new(0.32, -8, 0, 28)
+rageTimeBox.Position = UDim2.new(0.67, 0, 0, 62)
+rageTimeBox.BackgroundColor3 = Color3.fromRGB(32, 32, 42)
+rageTimeBox.TextColor3 = Color3.fromRGB(0, 220, 255)
+rageTimeBox.Text = tostring(env.Config.RagebotAttackTime)
+rageTimeBox.Font = Enum.Font.GothamBold
+rageTimeBox.TextSize = 12
+rageTimeBox.ClearTextOnFocus = false
+rageTimeBox.ZIndex = 104
+rageTimeBox.Parent = rageSettingsFrame
+
+local rtCorner = Instance.new("UICorner")
+rtCorner.CornerRadius = UDim.new(0, 5)
+rtCorner.Parent = rageTimeBox
+
+local function setRagebotAttackTime(val)
+    local num = tonumber(val)
+    if not num then
+        rageTimeBox.Text = tostring(env.Config.RagebotAttackTime)
+        return
+    end
+    num = math.clamp(num, 0.1, 5)
+    num = math.floor(num * 100 + 0.5) / 100
+    env.Config.RagebotAttackTime = num
+    rageTimeBox.Text = tostring(num)
+    rageTimeLabel.Text = "Time Ragebot (0.1 - 5): " .. tostring(num)
+    saveConfig(selectedConfigName)
+end
+
+rageTimeBox.FocusLost:Connect(function()
+    setRagebotAttackTime(rageTimeBox.Text)
 end)
 
 local voidspamSettingsFrame = Instance.new("Frame")
-voidspamSettingsFrame.Size = UDim2.new(1, -10, 0, 66)
+voidspamSettingsFrame.Size = UDim2.new(1, -8, 0, 66)
 voidspamSettingsFrame.BackgroundColor3 = Color3.fromRGB(22, 22, 28)
 voidspamSettingsFrame.BorderSizePixel = 0
-voidspamSettingsFrame.Visible = getgenv().Config.RagebotEnabled and getgenv().Config.VoidspamEnabled
+voidspamSettingsFrame.Visible = env.Config.RagebotEnabled and env.Config.VoidspamEnabled
 voidspamSettingsFrame.ZIndex = 103
 voidspamSettingsFrame.Parent = tabRage
 
@@ -511,7 +1275,7 @@ local vsTitle = Instance.new("TextLabel")
 vsTitle.Size = UDim2.new(1, -16, 0, 20)
 vsTitle.Position = UDim2.new(0, 8, 0, 4)
 vsTitle.BackgroundTransparency = 1
-vsTitle.Text = "--- Voidspam Settings ---"
+vsTitle.Text = "--- Voidspam Settings (-10T / +100B) ---"
 vsTitle.TextColor3 = Color3.fromRGB(0, 220, 255)
 vsTitle.Font = Enum.Font.GothamBold
 vsTitle.TextSize = 11
@@ -523,7 +1287,7 @@ local timeVoidLabel = Instance.new("TextLabel")
 timeVoidLabel.Size = UDim2.new(0.65, -8, 0, 28)
 timeVoidLabel.Position = UDim2.new(0, 8, 0, 28)
 timeVoidLabel.BackgroundTransparency = 1
-timeVoidLabel.Text = "Time in Void (0.1 - 5): " .. tostring(getgenv().Config.TimeInVoid)
+timeVoidLabel.Text = "Time in Void (0.1 - 5): " .. tostring(env.Config.TimeInVoid)
 timeVoidLabel.TextColor3 = Color3.fromRGB(220, 220, 230)
 timeVoidLabel.Font = Enum.Font.GothamMedium
 timeVoidLabel.TextSize = 12
@@ -536,7 +1300,7 @@ timeVoidBox.Size = UDim2.new(0.32, -8, 0, 28)
 timeVoidBox.Position = UDim2.new(0.67, 0, 0, 28)
 timeVoidBox.BackgroundColor3 = Color3.fromRGB(32, 32, 42)
 timeVoidBox.TextColor3 = Color3.fromRGB(0, 220, 255)
-timeVoidBox.Text = tostring(getgenv().Config.TimeInVoid)
+timeVoidBox.Text = tostring(env.Config.TimeInVoid)
 timeVoidBox.Font = Enum.Font.GothamBold
 timeVoidBox.TextSize = 12
 timeVoidBox.ClearTextOnFocus = false
@@ -548,43 +1312,59 @@ tvCorner.CornerRadius = UDim.new(0, 5)
 tvCorner.Parent = timeVoidBox
 
 local function updateVoidspamVisibility()
-    voidspamSettingsFrame.Visible = (getgenv().Config.RagebotEnabled and getgenv().Config.VoidspamEnabled)
+    voidspamSettingsFrame.Visible = (env.Config.RagebotEnabled and env.Config.VoidspamEnabled)
 end
 
 local function setTimeInVoid(val)
     local num = tonumber(val)
     if not num then
-        timeVoidBox.Text = tostring(getgenv().Config.TimeInVoid)
+        timeVoidBox.Text = tostring(env.Config.TimeInVoid)
         return
     end
     num = math.clamp(num, 0.1, 5)
     num = math.floor(num * 100 + 0.5) / 100
-    getgenv().Config.TimeInVoid = num
+    env.Config.TimeInVoid = num
     timeVoidBox.Text = tostring(num)
     timeVoidLabel.Text = "Time in Void (0.1 - 5): " .. tostring(num)
-    saveConfig()
+    saveConfig(selectedConfigName)
 end
 
 timeVoidBox.FocusLost:Connect(function()
     setTimeInVoid(timeVoidBox.Text)
 end)
 
-rageRef = addToggle(tabRage, "Ragebot & Fake Position", getgenv().Config.RagebotEnabled, function(val)
-    getgenv().Config.RagebotEnabled = val
-    getgenv().Config.Enabled = val
+rageRef = addToggle(tabRage, "Ragebot & Fake Position", env.Config.RagebotEnabled, function(val)
+    env.Config.RagebotEnabled = val
+    env.Config.Enabled = val
     rageSettingsFrame.Visible = val
     updateVoidspamVisibility()
     setCharacterInvisible(val)
+    if not val then currentPhaseText = "IDLE" end
     updateRagebotStatusHUD()
-end)
+end, "RagebotEnabled")
 
-voidspamRef = addToggle(tabRage, "Voidspam", getgenv().Config.VoidspamEnabled, function(val)
-    getgenv().Config.VoidspamEnabled = val
+voidspamRef = addToggle(tabRage, "Voidspam", env.Config.VoidspamEnabled, function(val)
+    env.Config.VoidspamEnabled = val
     updateVoidspamVisibility()
+end, "VoidspamEnabled")
+
+aaRef = addToggle(tabRage, "Anti-Aim (Body 90°)", env.Config.AntiAimEnabled, function(val)
+    env.Config.AntiAimEnabled = val
+end, "AntiAimEnabled")
+
+local aaModes = {"Right 90°", "Left 90°", "Jitter 90°"}
+local currentAaIndex = table.find(aaModes, env.Config.AntiAimMode) or 1
+local aaModeBtn = addButton(tabRage, "Anti-Aim Mode: " .. env.Config.AntiAimMode, function() end)
+aaModeBtn.MouseButton1Click:Connect(function()
+    currentAaIndex = currentAaIndex % #aaModes + 1
+    local chosenMode = aaModes[currentAaIndex]
+    env.Config.AntiAimMode = chosenMode
+    aaModeBtn.Text = "Anti-Aim Mode: " .. chosenMode
+    saveConfig(selectedConfigName)
 end)
 
-underRef = addToggle(tabRage, "Underground", getgenv().Config.UndergroundEnabled, function(val)
-    getgenv().Config.UndergroundEnabled = val
+underRef = addToggle(tabRage, "Underground", env.Config.UndergroundEnabled, function(val)
+    env.Config.UndergroundEnabled = val
     if not val then
         pcall(function()
             local char = lplr.Character
@@ -593,26 +1373,27 @@ underRef = addToggle(tabRage, "Underground", getgenv().Config.UndergroundEnabled
             end
         end)
     end
-end)
+end, "UndergroundEnabled")
 
-triggersRef = addToggle(tabLegit, "Triggerbot", getgenv().Config.TriggerbotEnabled, function(val)
-    getgenv().Config.TriggerbotEnabled = val
-end)
+triggersRef = addToggle(tabLegit, "Triggerbot", env.Config.TriggerbotEnabled, function(val)
+    env.Config.TriggerbotEnabled = val
+end, "TriggerbotEnabled")
 
 -- ==================== SEKCJA PLAYER & ANIMACJE ====================
 local playerSectionLabel = Instance.new("TextLabel")
 playerSectionLabel.Size = UDim2.new(1, 0, 0, 20)
 playerSectionLabel.BackgroundTransparency = 1
-playerSectionLabel.Text = "--- Camera & Visual ---"
+playerSectionLabel.Text = "--- Camera & Movement ---"
 playerSectionLabel.TextColor3 = Color3.fromRGB(0, 220, 255)
 playerSectionLabel.Font = Enum.Font.GothamBold
 playerSectionLabel.TextSize = 12
 playerSectionLabel.Parent = tabPlayer
 
-stretchRef = addToggle(tabPlayer, "Camera Stretch", getgenv().Config.cameraStretch, function(val)
-    getgenv().Config.cameraStretch = val
-    saveConfig()
-end)
+thirdPersonRef = addToggle(tabPlayer, "Third Person", env.Config.ThirdPersonEnabled, function(val)
+    env.Config.ThirdPersonEnabled = val
+    applyThirdPerson(val)
+    saveConfig(selectedConfigName)
+end, "ThirdPersonEnabled")
 
 local emoteSectionLabel = Instance.new("TextLabel")
 emoteSectionLabel.Size = UDim2.new(1, 0, 0, 20)
@@ -647,7 +1428,7 @@ addButton(tabPlayer, "⏹️ Zatrzymaj Animację", function()
 end)
 
 local animTextBox = Instance.new("TextBox")
-animTextBox.Size = UDim2.new(1, -10, 0, 36)
+animTextBox.Size = UDim2.new(1, -8, 0, 36)
 animTextBox.BackgroundColor3 = Color3.fromRGB(22, 22, 28)
 animTextBox.TextColor3 = Color3.fromRGB(255, 255, 255)
 animTextBox.PlaceholderText = "Wpisz ID animacji..."
@@ -678,87 +1459,242 @@ hudSectionLabel.Font = Enum.Font.GothamBold
 hudSectionLabel.TextSize = 12
 hudSectionLabel.Parent = tabHud
 
-statusRef = addToggle(tabHud, "Ragebot Status", getgenv().Config.RagebotStatusEnabled, function(val)
-    getgenv().Config.RagebotStatusEnabled = val
+statusRef = addToggle(tabHud, "Ragebot Status", env.Config.RagebotStatusEnabled, function(val)
+    env.Config.RagebotStatusEnabled = val
     updateRagebotStatusHUD()
-end)
+end, "RagebotStatusEnabled")
 
-local fontBtn = addButton(tabHud, "Status Font: " .. getgenv().Config.StatusFont, function() end)
+local fontBtn = addButton(tabHud, "Status Font: " .. env.Config.StatusFont, function() end)
 fontBtn.MouseButton1Click:Connect(function()
     currentFontIndex = currentFontIndex % #fontList + 1
     local chosenFont = fontList[currentFontIndex]
     applyStatusFont(chosenFont)
     fontBtn.Text = "Status Font: " .. chosenFont
-    saveConfig()
+    saveConfig(selectedConfigName)
 end)
 
-chinaRef = addToggle(tabVisuals, "China Hat", getgenv().ChinaHatSettings.enabled, function(val)
-    getgenv().ChinaHatSettings.enabled = val
+chinaRef = addToggle(tabVisuals, "China Hat", env.ChinaHatSettings.enabled, function(val)
+    applyChinaHat(val)
+    saveConfig(selectedConfigName)
+end, "ChinaHatEnabled")
+
+-- ==================== SEKCJA SETTINGS (CONFIG LIST SYSTEM) ====================
+local cfgTitleLabel = Instance.new("TextLabel")
+cfgTitleLabel.Size = UDim2.new(1, -8, 0, 20)
+cfgTitleLabel.BackgroundTransparency = 1
+cfgTitleLabel.Text = "--- Config List Manager ---"
+cfgTitleLabel.TextColor3 = Color3.fromRGB(0, 220, 255)
+cfgTitleLabel.Font = Enum.Font.GothamBold
+cfgTitleLabel.TextSize = 12
+cfgTitleLabel.ZIndex = 103
+cfgTitleLabel.Parent = tabSettings
+
+local selectedCfgStatus = Instance.new("TextLabel")
+selectedCfgStatus.Size = UDim2.new(1, -8, 0, 20)
+selectedCfgStatus.BackgroundTransparency = 1
+selectedCfgStatus.Text = "Wybrany CFG: " .. selectedConfigName
+selectedCfgStatus.TextColor3 = Color3.fromRGB(220, 220, 230)
+selectedCfgStatus.Font = Enum.Font.GothamMedium
+selectedCfgStatus.TextSize = 12
+selectedCfgStatus.TextXAlignment = Enum.TextXAlignment.Left
+selectedCfgStatus.ZIndex = 103
+selectedCfgStatus.Parent = tabSettings
+
+local cfgNameBox = Instance.new("TextBox")
+cfgNameBox.Size = UDim2.new(1, -8, 0, 34)
+cfgNameBox.BackgroundColor3 = Color3.fromRGB(22, 22, 28)
+cfgNameBox.TextColor3 = Color3.fromRGB(255, 255, 255)
+cfgNameBox.PlaceholderText = "Nazwa configu (np. RageCfg)..."
+cfgNameBox.PlaceholderColor3 = Color3.fromRGB(120, 120, 130)
+cfgNameBox.Text = selectedConfigName
+cfgNameBox.Font = Enum.Font.GothamMedium
+cfgNameBox.TextSize = 12
+cfgNameBox.ClearTextOnFocus = false
+cfgNameBox.ZIndex = 103
+cfgNameBox.Parent = tabSettings
+
+local cfgBoxCorner = Instance.new("UICorner")
+cfgBoxCorner.CornerRadius = UDim.new(0, 6)
+cfgBoxCorner.Parent = cfgNameBox
+
+local cfgListFrame = Instance.new("ScrollingFrame")
+cfgListFrame.Size = UDim2.new(1, -8, 0, 115)
+cfgListFrame.BackgroundColor3 = Color3.fromRGB(20, 20, 26)
+cfgListFrame.BorderSizePixel = 0
+cfgListFrame.ScrollBarThickness = 3
+cfgListFrame.CanvasSize = UDim2.new(0, 0, 0, 0)
+cfgListFrame.ZIndex = 103
+cfgListFrame.Parent = tabSettings
+
+local cfgListCorner = Instance.new("UICorner")
+cfgListCorner.CornerRadius = UDim.new(0, 6)
+cfgListCorner.Parent = cfgListFrame
+
+local cfgListStroke = Instance.new("UIStroke")
+cfgListStroke.Color = Color3.fromRGB(45, 45, 55)
+cfgListStroke.Thickness = 1
+cfgListStroke.Parent = cfgListFrame
+
+local cfgListLayout = Instance.new("UIListLayout")
+cfgListLayout.SortOrder = Enum.SortOrder.LayoutOrder
+cfgListLayout.Padding = UDim.new(0, 4)
+cfgListLayout.Parent = cfgListFrame
+
+local cfgListPadding = Instance.new("UIPadding")
+cfgListPadding.PaddingTop = UDim.new(0, 5)
+cfgListPadding.PaddingBottom = UDim.new(0, 5)
+cfgListPadding.PaddingLeft = UDim.new(0, 5)
+cfgListPadding.PaddingRight = UDim.new(0, 5)
+cfgListPadding.Parent = cfgListFrame
+
+cfgListLayout:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
+    cfgListFrame.CanvasSize = UDim2.new(0, 0, 0, cfgListLayout.AbsoluteContentSize.Y + 12)
+end)
+
+local function refreshConfigListUI()
+    for _, child in ipairs(cfgListFrame:GetChildren()) do
+        if child:IsA("TextButton") then
+            child:Destroy()
+        end
+    end
+
+    local configs = listAllConfigs()
+    for _, cfgName in ipairs(configs) do
+        local isSelected = (cfgName == selectedConfigName)
+        local itemBtn = Instance.new("TextButton")
+        itemBtn.Size = UDim2.new(1, -6, 0, 28)
+        itemBtn.BackgroundColor3 = isSelected and Color3.fromRGB(0, 140, 175) or Color3.fromRGB(28, 28, 36)
+        itemBtn.TextColor3 = isSelected and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(210, 210, 220)
+        itemBtn.Text = (isSelected and "  ▶ " or "  • ") .. cfgName
+        itemBtn.Font = isSelected and Enum.Font.GothamBold or Enum.Font.GothamMedium
+        itemBtn.TextSize = 12
+        itemBtn.TextXAlignment = Enum.TextXAlignment.Left
+        itemBtn.AutoButtonColor = false
+        itemBtn.ZIndex = 104
+        itemBtn.Parent = cfgListFrame
+
+        local itemCorner = Instance.new("UICorner")
+        itemCorner.CornerRadius = UDim.new(0, 5)
+        itemCorner.Parent = itemBtn
+
+        itemBtn.MouseButton1Click:Connect(function()
+            selectedConfigName = cfgName
+            cfgNameBox.Text = cfgName
+            selectedCfgStatus.Text = "Wybrany CFG: " .. selectedConfigName
+            refreshConfigListUI()
+        end)
+    end
+end
+
+local function loadConfigByName(cfgName)
+    local name = sanitizeCfgName(cfgName or selectedConfigName)
+    selectedConfigName = name
+    cfgNameBox.Text = name
+
+    local rawContent = nil
     pcall(function()
-        local character = lplr.Character
-        if not character then return end
-        if not val then
-            local existingHat = character:FindFirstChild("ChinaHatPart")
-            if existingHat then existingHat:Destroy() end
-        else
-            local head = character:FindFirstChild("Head")
-            if head and not character:FindFirstChild("ChinaHatPart") then
-                local Cone = Instance.new("Part")
-                Cone.Name = "ChinaHatPart"
-                Cone.Size = Vector3.new(1, 1, 1)
-                Cone.Material = Enum.Material.Neon
-                Cone.Transparency = 0.2
-                Cone.CanCollide = false
-                Cone.Color = getgenv().ChinaHatSettings.hatColor 
-
-                local Mesh = Instance.new("SpecialMesh")
-                Mesh.MeshType = Enum.MeshType.FileMesh
-                Mesh.MeshId = "rbxassetid://1033714"
-                Mesh.Scale = Vector3.new(1.7, 1.1, 1.7)
-                Mesh.Parent = Cone
-
-                local Weld = Instance.new("Weld")
-                Weld.Part0 = head
-                Weld.Part1 = Cone
-                Weld.C0 = CFrame.new(0, 0.9, 0)
-                Weld.Parent = Cone
-
-                Cone.Parent = character
+        if typeof(isfile) == "function" and typeof(readfile) == "function" then
+            local path = getCfgFilePath(name)
+            if isfile(path) then
+                rawContent = readfile(path)
             end
         end
     end)
-end)
 
-addButton(tabSettings, "💾 Zapisz CFG", function() saveConfig() end)
-addButton(tabSettings, "📂 Załaduj CFG", function()
-    pcall(function()
-        if not isfile or not readfile then return end
-        if isfile(CFG_PATH) then
-            local content = readfile(CFG_PATH)
-            local data = HttpService:JSONDecode(content)
-            if data and type(data) == "table" then
-                for k, v in pairs(data) do
-                    if getgenv().Config[k] ~= nil then
-                        getgenv().Config[k] = v
-                    end
-                end
-            end
-        end
+    if not rawContent and env.MemoryConfigs[name] then
+        rawContent = env.MemoryConfigs[name]
+    end
+
+    if not rawContent then
+        selectedCfgStatus.Text = "Brak pliku dla: " .. name
+        return
+    end
+
+    local okDecode, data = pcall(function()
+        return HttpService:JSONDecode(rawContent)
     end)
-    if triggersRef then triggersRef.SetState(getgenv().Config.TriggerbotEnabled) end
-    if rageRef then rageRef.SetState(getgenv().Config.RagebotEnabled) end
-    if voidspamRef then voidspamRef.SetState(getgenv().Config.VoidspamEnabled) end
-    if underRef then underRef.SetState(getgenv().Config.UndergroundEnabled) end
-    if stretchRef then stretchRef.SetState(getgenv().Config.cameraStretch) end
-    if statusRef then statusRef.SetState(getgenv().Config.RagebotStatusEnabled) end
-    currentFontIndex = table.find(fontList, getgenv().Config.StatusFont) or 1
+    if not okDecode or type(data) ~= "table" then
+        selectedCfgStatus.Text = "Błąd odczytu: " .. name
+        return
+    end
+
+    for k, v in pairs(data) do
+        if k == "MaxDistanceFromTarget" or v == "INF" then
+            env.Config.MaxDistanceFromTarget = math.huge
+        elseif env.Config[k] ~= nil then
+            env.Config[k] = v
+        end
+    end
+
+    env.Config.MaxDistanceFromTarget = math.huge
+    env.Config.Keybinds = env.Config.Keybinds or {}
+
+    if triggersRef then triggersRef.SetState(env.Config.TriggerbotEnabled) end
+    if rageRef then rageRef.SetState(env.Config.RagebotEnabled) end
+    if voidspamRef then voidspamRef.SetState(env.Config.VoidspamEnabled) end
+    if aaRef then aaRef.SetState(env.Config.AntiAimEnabled) end
+    if underRef then underRef.SetState(env.Config.UndergroundEnabled) end
+    if thirdPersonRef then thirdPersonRef.SetState(env.Config.ThirdPersonEnabled) end
+    if statusRef then statusRef.SetState(env.Config.RagebotStatusEnabled) end
+    if chinaRef then chinaRef.SetState(env.Config.ChinaHatEnabled) end
+
+    for _, reg in pairs(toggleRegistry) do
+        if reg.RefreshBindBadge then reg.RefreshBindBadge() end
+    end
+
+    currentAaIndex = table.find(aaModes, env.Config.AntiAimMode) or 1
+    aaModeBtn.Text = "Anti-Aim Mode: " .. aaModes[currentAaIndex]
+
+    currentFontIndex = table.find(fontList, env.Config.StatusFont) or 1
     applyStatusFont(fontList[currentFontIndex])
     fontBtn.Text = "Status Font: " .. fontList[currentFontIndex]
-    setTimeInVoid(getgenv().Config.TimeInVoid)
-    weaponBtn.Text = "Weapon: " .. getgenv().Config.WeaponSlot
+
+    setTimeInVoid(env.Config.TimeInVoid)
+    setRagebotAttackTime(env.Config.RagebotAttackTime)
+
+    currentSlotIndex = table.find(slotsList, env.Config.WeaponSlot) or 1
+    weaponBtn.Text = "Weapon: " .. env.Config.WeaponSlot
+
     updateVoidspamVisibility()
     updateRagebotStatusHUD()
+    refreshMobileQuickButton()
+    refreshConfigListUI()
+    selectedCfgStatus.Text = "Załadowano CFG: " .. name
+end
+
+addButton(tabSettings, "📂 Załaduj wybrany CFG", function()
+    local targetName = sanitizeCfgName(cfgNameBox.Text ~= "" and cfgNameBox.Text or selectedConfigName)
+    loadConfigByName(targetName)
 end)
+
+addButton(tabSettings, "💾 Zapisz / Utwórz CFG", function()
+    local targetName = sanitizeCfgName(cfgNameBox.Text ~= "" and cfgNameBox.Text or selectedConfigName)
+    saveConfig(targetName)
+    cfgNameBox.Text = targetName
+    selectedCfgStatus.Text = "Zapisano CFG: " .. targetName
+    refreshConfigListUI()
+end)
+
+addButton(tabSettings, "🔄 Odśwież listę CFG", function()
+    refreshConfigListUI()
+    selectedCfgStatus.Text = "Lista odświeżona (" .. selectedConfigName .. ")"
+end)
+
+addButton(tabSettings, "🗑️ Usuń wybrany CFG", function()
+    local targetName = sanitizeCfgName(cfgNameBox.Text ~= "" and cfgNameBox.Text or selectedConfigName)
+    deleteConfig(targetName)
+    local remaining = listAllConfigs()
+    selectedConfigName = remaining[1] or "RageCfg"
+    cfgNameBox.Text = selectedConfigName
+    selectedCfgStatus.Text = "Usunięto CFG: " .. targetName
+    refreshConfigListUI()
+end)
+
+-- Tworzymy domyślny wpis RageCfg na starcie jeśli lista jest pusta, żeby było od razu widać przykład
+if not env.MemoryConfigs["RageCfg"] then
+    saveConfig("RageCfg")
+end
+refreshConfigListUI()
 
 -- ==================== LOGIKA GRY ====================
 local function handleDangerousItems()
@@ -788,14 +1724,14 @@ end
 task.spawn(function()
     while true do
         handleDangerousItems()
-        task.wait(0.5)
+        task.wait(0.6)
     end
 end)
 
 task.spawn(function()
     while true do
         task.wait(0.2)
-        if getgenv().Config.UndergroundEnabled then
+        if env.Config.UndergroundEnabled and not env.Config.RagebotEnabled then
             pcall(function()
                 local char = lplr.Character
                 if char and char:FindFirstChild("HumanoidRootPart") then
@@ -813,23 +1749,40 @@ end)
 task.spawn(function()
     while true do
         task.wait(1)
-        if not getgenv().Config.RagebotEnabled then continue end
+        if not env.Config.RagebotEnabled then continue end
         if FighterController and FighterController.LocalFighter then
             pcall(function() FighterController.LocalFighter:EquipItem(getSlotNumber()) end)
         end
     end
 end)
 
-local character = lplr.Character or lplr.CharacterAdded:Wait()
-local humanoidRootPart = character:WaitForChild("HumanoidRootPart")
+local character = lplr.Character
+local humanoidRootPart = character and character:FindFirstChild("HumanoidRootPart")
+
+task.spawn(function()
+    if not character then
+        character = lplr.CharacterAdded:Wait()
+    end
+    humanoidRootPart = character:FindFirstChild("HumanoidRootPart") or character:WaitForChild("HumanoidRootPart", 15)
+end)
 
 lplr.CharacterAdded:Connect(function(newChar)
     character = newChar
-    humanoidRootPart = character:WaitForChild("HumanoidRootPart")
-    if getgenv().Config.RagebotEnabled then
-        task.wait(0.2)
-        setCharacterInvisible(true)
-    end
+    task.spawn(function()
+        humanoidRootPart = newChar:FindFirstChild("HumanoidRootPart") or newChar:WaitForChild("HumanoidRootPart", 15)
+        if env.Config.RagebotEnabled then
+            task.wait(0.2)
+            setCharacterInvisible(true)
+        end
+        if env.Config.ThirdPersonEnabled then
+            task.wait(0.2)
+            applyThirdPerson(true)
+        end
+        if env.Config.ChinaHatEnabled then
+            task.wait(0.2)
+            applyChinaHat(true)
+        end
+    end)
 end)
 
 local deflecting = {}
@@ -876,7 +1829,7 @@ local function getClosestTarget()
     if not char then return nil, nil, nil end
     local myRoot = char:FindFirstChild("HumanoidRootPart")
     if not myRoot then return nil, nil, nil end
-    
+
     local closestPlayer, closestRoot, closestHead = nil, nil, nil
     local closestDist = math.huge
     for _, player in plrs:GetPlayers() do
@@ -900,29 +1853,31 @@ end
 
 local lastFire = 0
 local voidCycleStart = 0
-local inVoidPhase = true
-local lastVoidModeActive = false
+local voidStage = 0
+local lastRageState = false
 
 runS.Heartbeat:Connect(function()
-    local isVoidspamRageActive = getgenv().Config.RagebotEnabled and getgenv().Config.VoidspamEnabled
+    local rageActive = env.Config.RagebotEnabled
+    local voidspamActive = rageActive and env.Config.VoidspamEnabled
 
-    if isVoidspamRageActive and not lastVoidModeActive then
+    if rageActive and not lastRageState then
         voidCycleStart = tick()
-        inVoidPhase = true
-    elseif not isVoidspamRageActive then
-        inVoidPhase = false
+        voidStage = 0
+    elseif not rageActive then
+        voidStage = 0
+        currentPhaseText = "IDLE"
     end
-    lastVoidModeActive = isVoidspamRageActive
+    lastRageState = rageActive
 
     if lplr.Character and lplr.Character:FindFirstChild("HumanoidRootPart") then
         local myRootPart = lplr.Character.HumanoidRootPart
-        if myRootPart.Position.Y < -40 and not getgenv().Config.UndergroundEnabled and not isVoidspamRageActive then
+        if myRootPart.Position.Y < -40 and not env.Config.UndergroundEnabled and not rageActive then
             myRootPart.CFrame = CFrame.new(myRootPart.Position.X, 50, myRootPart.Position.Z)
-            myRootPart.Velocity = Vector3.zero
+            myRootPart.AssemblyLinearVelocity = Vector3.zero
         end
     end
 
-    if not getgenv().Config.RagebotEnabled then
+    if not rageActive then
         currentRageTargetName = nil
         updateRagebotStatusHUD()
         return
@@ -933,83 +1888,95 @@ runS.Heartbeat:Connect(function()
     updateDeflection()
     local targetPlayer, targetRoot, targetHead = getClosestTarget()
     currentRageTargetName = targetPlayer and (targetPlayer.DisplayName or targetPlayer.Name) or nil
-    updateRagebotStatusHUD()
 
     local desyncCF = nil
+    local aaYaw = env.Config.AntiAimEnabled and getAntiAimAngle() or 0
 
     if targetPlayer and targetRoot and targetHead then
         local pHum = targetPlayer.Character and targetPlayer.Character:FindFirstChildWhichIsA("Humanoid")
         local isTargetDead = (not pHum or pHum.Health <= 0 or pHum.Health <= -150)
-        
+
         if isTargetDead then
-            local dropPos = targetRoot.Position + Vector3.new(0, getgenv().Config.DeathDropThreshold, 0)
-            desyncCF = CFrame.new(dropPos)
+            local dropPos = targetRoot.Position + Vector3.new(0, env.Config.DeathDropThreshold, 0)
+            desyncCF = CFrame.new(dropPos) * CFrame.Angles(0, aaYaw, 0)
         else
             local targetPos = targetRoot.Position
-            if getgenv().Config.RandomTeleport then
+            if env.Config.RandomTeleport then
                 local angle = math.random() * math.pi * 2
-                local radius = math.random(getgenv().Config.MinTeleportRadius * 10, getgenv().Config.MaxTeleportRadius * 10) / 10
-                local height = math.random(getgenv().Config.HeightOffsetMin * 10, getgenv().Config.HeightOffsetMax * 10) / 10
+                local radius = math.random(env.Config.MinTeleportRadius * 10, env.Config.MaxTeleportRadius * 10) / 10
+                local height = math.random(env.Config.HeightOffsetMin * 10, env.Config.HeightOffsetMax * 10) / 10
                 local randomOffset = Vector3.new(math.cos(angle) * radius, height, math.sin(angle) * radius)
                 targetPos = targetRoot.Position + randomOffset
             else
-                local behindOffset = Vector3.new(0, 0, getgenv().Config.BehindDistance)
+                local behindOffset = Vector3.new(0, 0, env.Config.BehindDistance)
                 targetPos = targetRoot.CFrame:PointToWorldSpace(behindOffset)
             end
 
-            local validPos = true
-            if targetPos.Y < getgenv().Config.MinBoundsY or targetPos.Y > getgenv().Config.MaxBoundsY then validPos = false end
-            if (targetPos - targetRoot.Position).Magnitude > getgenv().Config.MaxDistanceFromTarget then validPos = false end
-
-            if not validPos then targetPos = targetRoot.Position + Vector3.new(0, 2, 2) end
-            desyncCF = CFrame.lookAt(targetPos, targetHead.Position) * CFrame.Angles(math.rad(180), 0, 0)
+            desyncCF = CFrame.lookAt(targetPos, targetHead.Position) * CFrame.Angles(math.rad(180), aaYaw, 0)
         end
     else
         local myRoot = lplr.Character and lplr.Character:FindFirstChild("HumanoidRootPart")
-        if myRoot then desyncCF = myRoot.CFrame end
+        if myRoot then desyncCF = myRoot.CFrame * CFrame.Angles(0, aaYaw, 0) end
     end
 
     local effectiveCF = desyncCF
-    if isVoidspamRageActive then
-        local elapsed = tick() - voidCycleStart
-        local voidDuration = math.clamp(tonumber(getgenv().Config.TimeInVoid) or 0.5, 0.1, 5)
-        local peekDuration = 0.25
+    local canAttackThisFrame = true
 
-        if elapsed <= voidDuration then
-            inVoidPhase = true
-            local basePos = (desyncCF and desyncCF.Position) or (lplr.Character and lplr.Character:FindFirstChild("HumanoidRootPart") and lplr.Character.HumanoidRootPart.Position) or Vector3.zero
-            effectiveCF = CFrame.new(basePos.X, getgenv().Config.VoidPositionY, basePos.Z)
+    if rageActive then
+        local stepDuration = math.clamp(tonumber(env.Config.TimeInVoid) or 0.5, 0.1, 5)
+        local peekDuration = math.clamp(tonumber(env.Config.RagebotAttackTime) or 0.25, 0.1, 5)
+        local elapsed = tick() - voidCycleStart
+        local basePos = (desyncCF and desyncCF.Position) or (lplr.Character and lplr.Character:FindFirstChild("HumanoidRootPart") and lplr.Character.HumanoidRootPart.Position) or Vector3.zero
+
+        if voidspamActive then
+            if voidStage == 0 then
+                effectiveCF = CFrame.new(basePos.X, env.Config.VoidNegY, basePos.Z) * CFrame.Angles(0, aaYaw, 0)
+                currentPhaseText = "VOID -10T"
+                canAttackThisFrame = false
+                if elapsed >= stepDuration then
+                    voidStage = 1
+                    voidCycleStart = tick()
+                end
+            elseif voidStage == 1 then
+                effectiveCF = CFrame.new(basePos.X, env.Config.VoidPosY, basePos.Z) * CFrame.Angles(0, aaYaw, 0)
+                currentPhaseText = "VOID +100B"
+                canAttackThisFrame = false
+                if elapsed >= stepDuration then
+                    voidStage = 2
+                    voidCycleStart = tick()
+                end
+            else
+                effectiveCF = desyncCF
+                currentPhaseText = "ATTACKING"
+                canAttackThisFrame = true
+                if elapsed >= peekDuration then
+                    voidStage = 0
+                    voidCycleStart = tick()
+                end
+            end
         else
-            inVoidPhase = false
             effectiveCF = desyncCF
-            if elapsed >= (voidDuration + peekDuration) then
+            currentPhaseText = "ATTACKING"
+            canAttackThisFrame = true
+            if elapsed >= peekDuration then
                 voidCycleStart = tick()
-                inVoidPhase = true
             end
         end
     end
+
+    updateRagebotStatusHUD()
 
     if effectiveCF and lplr.Character then
         local myRoot = lplr.Character:FindFirstChild("HumanoidRootPart")
         if myRoot then
-            local oldCF = myRoot.CFrame
-            local oldVel = myRoot.Velocity
-            local oldRotVel = myRoot.RotVelocity
-            myRoot.CFrame = effectiveCF
-            runS:BindToRenderStep("__restore", 101, function()
-                if myRoot then
-                    myRoot.CFrame = oldCF
-                    myRoot.Velocity = oldVel
-                    myRoot.RotVelocity = oldRotVel
-                end
-                runS:UnbindFromRenderStep("__restore")
+            pcall(function()
+                myRoot.CFrame = effectiveCF
             end)
         end
     end
 
+    if not canAttackThisFrame then return end
     if not targetPlayer or not targetHead or not targetRoot then return end
-    if isVoidspamRageActive and inVoidPhase then return end
-
     local pHum = targetPlayer.Character and targetPlayer.Character:FindFirstChildWhichIsA("Humanoid")
     if not pHum or pHum.Health <= 0 or pHum.Health <= -150 then return end
     if deflecting[targetPlayer] then return end
@@ -1017,48 +1984,73 @@ runS.Heartbeat:Connect(function()
     if not FighterController or not FighterController.LocalFighter then return end
     local item = FighterController.LocalFighter.EquippedItem
     if not item then return end
-    if tick() - lastFire < getgenv().Config.FireRate then return end
+    if tick() - lastFire < env.Config.FireRate then return end
     lastFire = tick()
-    
-    local originPos = (desyncCF and desyncCF.Position) or (effectiveCF and effectiveCF.Position) or targetRoot.Position
-    local targetPos = targetHead.Position
-    local aimCF = CFrame.lookAt(originPos, targetPos)
-    local targetCF = targetHead.CFrame
-    local randomOffset = Vector3.new((math.random() - 0.5) * 0.1, (math.random() - 0.5) * 0.1, (math.random() - 0.5) * 0.1)
-    local aimedPos = targetPos + randomOffset
-    local objSpaceHeadOffset = targetHead.CFrame:ToObjectSpace(CFrame.new(aimedPos))
-    local cameradata = {}
 
-    cameradata[string.char(1)] = {
-        [string.char(0)] = util:EncodeCFrame(aimCF),
-        [string.char(1)] = util:EncodeCFrame(targetCF),
-        [string.char(2)] = targetHead,
-        [string.char(3)] = util:EncodeCFrame(objSpaceHeadOffset)
-    }
-    repS.Remotes.Replication.Fighter.UseItem:FireServer(
-        item:Get("ObjectID"),
-        enum:ToEnum("StartShooting"),
-        cameradata,
-        nil
-    )
+    pcall(function()
+        if not util or not enum then return end
+        local originPos = (desyncCF and desyncCF.Position) or targetRoot.Position
+        local targetPos = targetHead.Position
+        local aimCF = CFrame.lookAt(originPos, targetPos)
+        local targetCF = targetHead.CFrame
+        local randomOffset = Vector3.new((math.random() - 0.5) * 0.04, (math.random() - 0.5) * 0.04, (math.random() - 0.5) * 0.04)
+        local aimedPos = targetPos + randomOffset
+        local objSpaceHeadOffset = targetHead.CFrame:ToObjectSpace(CFrame.new(aimedPos))
+        local cameradata = {}
+
+        cameradata[string.char(1)] = {
+            [string.char(0)] = util:EncodeCFrame(aimCF),
+            [string.char(1)] = util:EncodeCFrame(targetCF),
+            [string.char(2)] = targetHead,
+            [string.char(3)] = util:EncodeCFrame(objSpaceHeadOffset)
+        }
+        repS.Remotes.Replication.Fighter.UseItem:FireServer(
+            item:Get("ObjectID"),
+            enum:ToEnum("StartShooting"),
+            cameradata,
+            nil
+        )
+    end)
 end)
 
+-- Triggerbot uniwersalny (działa na PC przez mouse1click oraz na Mobile przez Raycast z kamery + Activate)
+local lastTriggerShot = 0
 runS.RenderStepped:Connect(function()
-    if not getgenv().Config.TriggerbotEnabled then return end
+    if not env.Config.TriggerbotEnabled then return end
+    if tick() - lastTriggerShot < 0.04 then return end
     pcall(function()
-        local mouse = lplr:GetMouse()
-        local target = mouse and mouse.Target
-        if target and target.Parent then
-            local enemyChar = target.Parent
+        local enemyChar = nil
+        local cam = ws.CurrentCamera
+        if cam then
+            local params = RaycastParams.new()
+            params.FilterType = Enum.RaycastFilterType.Exclude
+            if lplr.Character then
+                params.FilterDescendantsInstances = { lplr.Character }
+            end
+            local result = ws:Raycast(cam.CFrame.Position, cam.CFrame.LookVector * 1000, params)
+            if result and result.Instance then
+                enemyChar = result.Instance:FindFirstAncestorOfClass("Model")
+            end
+        end
+
+        if enemyChar then
             local enemyPlr = plrs:GetPlayerFromCharacter(enemyChar)
-            if enemyPlr and enemyPlr ~= lplr then
+            if enemyPlr and enemyPlr ~= lplr and isEnemy(enemyPlr) then
                 local hum = enemyChar:FindFirstChildOfClass("Humanoid")
-                if hum and hum.Health > 0 and mouse1click then
-                    mouse1click()
+                if hum and hum.Health > 0 then
+                    lastTriggerShot = tick()
+                    if typeof(mouse1click) == "function" then
+                        mouse1click()
+                    elseif lplr.Character then
+                        local tool = lplr.Character:FindFirstChildOfClass("Tool")
+                        if tool then
+                            tool:Activate()
+                        end
+                    end
                 end
             end
         end
     end)
 end)
 
-print("YorozLua Hub - Test peekDuration 0.25 przy Voidspamie!")
+print("YorozLua Hub - Full PC + Mobile Support + Config List załadowany!")
