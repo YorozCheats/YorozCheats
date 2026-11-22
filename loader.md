@@ -1,4 +1,4 @@
--- [[ YorozLua - Rivals Hub (Full PC + Mobile Support | Config List System + Time Ragebot + All Features) ]] --
+-- [[ YorozLua - Rivals Hub (Full PC + Mobile Support | Clean Config List + RMB Keybind + Smooth Drag) ]] --
 
 local safeCloneRef = (typeof(cloneref) == "function") and cloneref or function(obj) return obj end
 local env = (typeof(getgenv) == "function") and getgenv() or _G
@@ -19,8 +19,23 @@ end
 
 -- ==================== SYSTEM KONFIGURACJI (CFG LIST) ====================
 local CFG_DIR = "yorozlua/rivals/cfgs"
-local selectedConfigName = "RageCfg"
+local selectedConfigName = ""
 env.MemoryConfigs = env.MemoryConfigs or {}
+env.MemoryConfigs["settings"] = nil
+env.MemoryConfigs["RageCfg"] = nil
+
+pcall(function()
+    if typeof(delfile) == "function" and typeof(isfile) == "function" then
+        for _, legacyPath in ipairs({
+            CFG_DIR .. "/settings.json",
+            CFG_DIR .. "/RageCfg.json",
+        }) do
+            if isfile(legacyPath) then
+                delfile(legacyPath)
+            end
+        end
+    end
+end)
 
 env.Config = env.Config or {
     Enabled = false,
@@ -83,11 +98,7 @@ local waitingKeybindFor = nil
 local keybindPopup = nil
 
 local function sanitizeCfgName(rawName)
-    local cleaned = tostring(rawName or ""):gsub("%.json$", ""):gsub("[^%w_%-]", "")
-    if cleaned == "" then
-        cleaned = "default"
-    end
-    return cleaned
+    return tostring(rawName or ""):gsub("%.json$", ""):gsub("[^%w_%-]", "")
 end
 
 local function getCfgFilePath(cfgName)
@@ -119,13 +130,14 @@ end
 
 local function saveConfig(cfgName)
     local name = sanitizeCfgName(cfgName or selectedConfigName)
+    if name == "" then return false end
     selectedConfigName = name
 
     local payload = buildSerializableConfig()
     local okJson, json = pcall(function()
         return HttpService:JSONEncode(payload)
     end)
-    if not okJson or not json then return end
+    if not okJson or not json then return false end
 
     env.MemoryConfigs[name] = json
 
@@ -134,6 +146,7 @@ local function saveConfig(cfgName)
         ensureCfgFolders()
         writefile(getCfgFilePath(name), json)
     end)
+    return true
 end
 
 local function listAllConfigs()
@@ -142,7 +155,7 @@ local function listAllConfigs()
 
     for memName, _ in pairs(env.MemoryConfigs) do
         local clean = sanitizeCfgName(memName)
-        if not seen[clean] then
+        if clean ~= "" and not seen[clean] then
             seen[clean] = true
             table.insert(found, clean)
         end
@@ -156,7 +169,7 @@ local function listAllConfigs()
                 local fileName = tostring(fullPath):match("([^/\\]+)$") or ""
                 if fileName:lower():sub(-5) == ".json" then
                     local clean = sanitizeCfgName(fileName:sub(1, -6))
-                    if not seen[clean] then
+                    if clean ~= "" and not seen[clean] then
                         seen[clean] = true
                         table.insert(found, clean)
                     end
@@ -165,16 +178,13 @@ local function listAllConfigs()
         end
     end)
 
-    if #found == 0 then
-        table.insert(found, "RageCfg")
-    end
-
     table.sort(found)
     return found
 end
 
 local function deleteConfig(cfgName)
     local name = sanitizeCfgName(cfgName)
+    if name == "" then return end
     env.MemoryConfigs[name] = nil
     pcall(function()
         if typeof(delfile) == "function" and typeof(isfile) == "function" then
@@ -347,31 +357,46 @@ local function getSlotNumber()
     return slots[env.Config.WeaponSlot] or 1
 end
 
--- Uniwersalny drag dla PC (Mouse) i Mobile (Touch)
+-- Niezawodny drag dla PC (Mouse) i Mobile (Touch) z przeliczaniem na absolutne piksele
 local function makeDraggable(dragHandle, targetFrame)
     local dragging = false
     local activeInput = nil
-    local dragStart = nil
-    local startPos = nil
+    local dragStartPos = nil
+    local frameStartAbsPos = nil
+
+    dragHandle.Active = true
 
     dragHandle.InputBegan:Connect(function(input)
         if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
             dragging = true
             activeInput = input
-            dragStart = input.Position
-            startPos = targetFrame.Position
+            dragStartPos = Vector2.new(input.Position.X, input.Position.Y)
+            frameStartAbsPos = targetFrame.AbsolutePosition
+
+            local parentGui = targetFrame.Parent
+            local anchorOffset = Vector2.new(
+                targetFrame.AnchorPoint.X * targetFrame.AbsoluteSize.X,
+                targetFrame.AnchorPoint.Y * targetFrame.AbsoluteSize.Y
+            )
+            local parentAbsPos = (parentGui and parentGui:IsA("GuiObject")) and parentGui.AbsolutePosition or Vector2.zero
+            local desiredAbsPos = frameStartAbsPos + anchorOffset - parentAbsPos
+
+            targetFrame.AnchorPoint = Vector2.new(0, 0)
+            targetFrame.Position = UDim2.new(0, desiredAbsPos.X, 0, desiredAbsPos.Y)
+            frameStartAbsPos = desiredAbsPos
         end
     end)
 
     UserInputService.InputChanged:Connect(function(input)
-        if dragging and input == activeInput and dragStart and startPos then
+        if dragging and input == activeInput and dragStartPos and frameStartAbsPos then
             if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
-                local delta = input.Position - dragStart
+                local currentPos = Vector2.new(input.Position.X, input.Position.Y)
+                local delta = currentPos - dragStartPos
                 targetFrame.Position = UDim2.new(
-                    startPos.X.Scale,
-                    startPos.X.Offset + delta.X,
-                    startPos.Y.Scale,
-                    startPos.Y.Offset + delta.Y
+                    0,
+                    frameStartAbsPos.X + delta.X,
+                    0,
+                    frameStartAbsPos.Y + delta.Y
                 )
             end
         end
@@ -498,7 +523,7 @@ toggleStroke.Color = Color3.fromRGB(0, 220, 255)
 toggleStroke.Transparency = 0.5
 toggleStroke.Parent = toggleBtn
 
--- Mobilny / pływający szybki przycisk dla zbindanej opcji (działa na ekranie dotykowym i PC)
+-- Mobilny / pływający szybki przycisk dla zbindanej opcji
 local mobileQuickBtn = Instance.new("TextButton")
 mobileQuickBtn.Name = "MobileQuickBindBtn"
 mobileQuickBtn.Size = UDim2.new(0, 110, 0, 38)
@@ -554,7 +579,9 @@ mobileQuickBtn.InputBegan:Connect(function(input)
         local mode = entry.Mode or "Toggle"
         if mode == "Toggle" then
             reg.SetState(not reg.GetState())
-            saveConfig(selectedConfigName)
+            if selectedConfigName ~= "" then
+                saveConfig(selectedConfigName)
+            end
         elseif mode == "Hold" or mode == "Always" then
             reg.SetState(true)
         end
@@ -605,7 +632,7 @@ topBar.Size = UDim2.new(1, 0, 0, 38)
 topBar.BackgroundColor3 = Color3.fromRGB(24, 24, 30)
 topBar.BorderSizePixel = 0
 topBar.Active = true
-topBar.ZIndex = 101
+topBar.ZIndex = 105
 topBar.Parent = mainFrame
 
 makeDraggable(topBar, mainFrame)
@@ -620,7 +647,7 @@ titleText.Font = Enum.Font.GothamBold
 titleText.TextSize = 14
 titleText.TextTruncate = Enum.TextTruncate.AtEnd
 titleText.TextXAlignment = Enum.TextXAlignment.Left
-titleText.ZIndex = 102
+titleText.ZIndex = 106
 titleText.Parent = topBar
 
 local closeButton = Instance.new("TextButton")
@@ -631,13 +658,13 @@ closeButton.TextColor3 = Color3.fromRGB(180, 180, 180)
 closeButton.Text = "✕"
 closeButton.Font = Enum.Font.GothamBold
 closeButton.TextSize = 14
-closeButton.ZIndex = 102
+closeButton.ZIndex = 107
 closeButton.Parent = topBar
 
 closeButton.MouseButton1Click:Connect(function() mainFrame.Visible = false end)
 toggleBtn.MouseButton1Click:Connect(function() mainFrame.Visible = not mainFrame.Visible end)
 
--- ==================== SYSTEM KEYBINDÓW (PC + MOBILE | HOLD / TOGGLE / ALWAYS) ====================
+-- ==================== SYSTEM KEYBINDÓW (RMB + HOLD / TOGGLE / ALWAYS) ====================
 local function ensureBindEntry(optionKey)
     if not env.Config.Keybinds then
         env.Config.Keybinds = {}
@@ -801,15 +828,14 @@ kpModeBtn.MouseButton1Click:Connect(function()
     local nextMode = bindModes[(idx % #bindModes) + 1]
     entry.Mode = nextMode
     local reg = toggleRegistry[activePopupOptionKey]
-    if reg and reg.RefreshBindBadge then
-        reg.RefreshBindBadge()
-    end
     if nextMode == "Always" and reg then
         reg.SetState(true)
     end
     refreshMobileQuickButton()
     refreshKeybindPopup()
-    saveConfig(selectedConfigName)
+    if selectedConfigName ~= "" then
+        saveConfig(selectedConfigName)
+    end
 end)
 
 kpMobileBtn.MouseButton1Click:Connect(function()
@@ -831,13 +857,11 @@ kpClearBtn.MouseButton1Click:Connect(function()
         quickBoundOptionKey = nil
     end
     waitingKeybindFor = nil
-    local reg = toggleRegistry[activePopupOptionKey]
-    if reg and reg.RefreshBindBadge then
-        reg.RefreshBindBadge()
-    end
     refreshMobileQuickButton()
     refreshKeybindPopup()
-    saveConfig(selectedConfigName)
+    if selectedConfigName ~= "" then
+        saveConfig(selectedConfigName)
+    end
 end)
 
 UserInputService.InputBegan:Connect(function(input, gameProcessed)
@@ -849,14 +873,11 @@ UserInputService.InputBegan:Connect(function(input, gameProcessed)
             else
                 entry.Key = input.KeyCode.Name
             end
-            local boundKey = waitingKeybindFor
             waitingKeybindFor = nil
-            local reg = toggleRegistry[boundKey]
-            if reg and reg.RefreshBindBadge then
-                reg.RefreshBindBadge()
-            end
             refreshKeybindPopup()
-            saveConfig(selectedConfigName)
+            if selectedConfigName ~= "" then
+                saveConfig(selectedConfigName)
+            end
         end
         return
     end
@@ -877,7 +898,9 @@ UserInputService.InputBegan:Connect(function(input, gameProcessed)
                 local mode = entry.Mode or "Toggle"
                 if mode == "Toggle" then
                     reg.SetState(not reg.GetState())
-                    saveConfig(selectedConfigName)
+                    if selectedConfigName ~= "" then
+                        saveConfig(selectedConfigName)
+                    end
                 elseif mode == "Hold" then
                     reg.SetState(true)
                 elseif mode == "Always" then
@@ -1005,6 +1028,7 @@ local function addToggle(tab, text, defaultConfig, callback, optionKey)
     rowFrame.Size = UDim2.new(1, -8, 0, 38)
     rowFrame.BackgroundColor3 = Color3.fromRGB(22, 22, 28)
     rowFrame.BorderSizePixel = 0
+    rowFrame.Active = true
     rowFrame.ZIndex = 103
     rowFrame.Parent = tab
 
@@ -1013,7 +1037,7 @@ local function addToggle(tab, text, defaultConfig, callback, optionKey)
     rCorner.Parent = rowFrame
 
     local label = Instance.new("TextLabel")
-    label.Size = UDim2.new(1, -124, 1, 0)
+    label.Size = UDim2.new(1, -56, 1, 0)
     label.Position = UDim2.new(0, 10, 0, 0)
     label.BackgroundTransparency = 1
     label.TextColor3 = Color3.fromRGB(220, 220, 230)
@@ -1024,32 +1048,6 @@ local function addToggle(tab, text, defaultConfig, callback, optionKey)
     label.TextXAlignment = Enum.TextXAlignment.Left
     label.ZIndex = 104
     label.Parent = rowFrame
-
-    local bindBadge = Instance.new("TextButton")
-    bindBadge.Size = UDim2.new(0, 66, 0, 24)
-    bindBadge.Position = UDim2.new(1, -114, 0.5, -12)
-    bindBadge.BackgroundColor3 = Color3.fromRGB(30, 30, 40)
-    bindBadge.TextColor3 = Color3.fromRGB(0, 220, 255)
-    bindBadge.Text = "[Bind]"
-    bindBadge.Font = Enum.Font.Code
-    bindBadge.TextSize = 10
-    bindBadge.ZIndex = 105
-    bindBadge.Parent = rowFrame
-
-    local bCorner = Instance.new("UICorner")
-    bCorner.CornerRadius = UDim.new(0, 5)
-    bCorner.Parent = bindBadge
-
-    local function refreshBindBadge()
-        local entry = ensureBindEntry(bindId)
-        if entry.Mode == "Always" then
-            bindBadge.Text = "[ALWAYS]"
-        elseif entry.Key and entry.Key ~= "None" then
-            bindBadge.Text = "[" .. entry.Key .. ":" .. string.sub(entry.Mode or "Toggle", 1, 1) .. "]"
-        else
-            bindBadge.Text = "[Bind]"
-        end
-    end
 
     local switchBtn = Instance.new("TextButton")
     switchBtn.Size = UDim2.new(0, 38, 0, 22)
@@ -1099,7 +1097,6 @@ local function addToggle(tab, text, defaultConfig, callback, optionKey)
     end
 
     updateVisual(enabled)
-    refreshBindBadge()
 
     local function toggleAction()
         local entry = ensureBindEntry(bindId)
@@ -1108,28 +1105,27 @@ local function addToggle(tab, text, defaultConfig, callback, optionKey)
         else
             setStateInternal(not enabled)
         end
-        saveConfig(selectedConfigName)
+        if selectedConfigName ~= "" then
+            saveConfig(selectedConfigName)
+        end
     end
 
     switchBtn.MouseButton1Click:Connect(toggleAction)
-    bindBadge.MouseButton1Click:Connect(function()
-        openKeybindPopupFor(bindId)
-    end)
 
-    rowFrame.InputBegan:Connect(function(input)
+    local function openBindMenu(input)
         if input.UserInputType == Enum.UserInputType.MouseButton2 then
             openKeybindPopupFor(bindId)
         end
-    end)
-    bindBadge.MouseButton2Click:Connect(function()
-        openKeybindPopupFor(bindId)
-    end)
+    end
+
+    rowFrame.InputBegan:Connect(openBindMenu)
+    label.InputBegan:Connect(openBindMenu)
+    switchBtn.InputBegan:Connect(openBindMenu)
 
     local api = {
         Label = text,
         SetState = setStateInternal,
         GetState = function() return enabled end,
-        RefreshBindBadge = refreshBindBadge,
     }
     toggleRegistry[bindId] = api
     return api
@@ -1210,7 +1206,9 @@ weaponBtn.MouseButton1Click:Connect(function()
     local newSlot = slotsList[currentSlotIndex]
     env.Config.WeaponSlot = newSlot
     weaponBtn.Text = "Weapon: " .. newSlot
-    saveConfig(selectedConfigName)
+    if selectedConfigName ~= "" then
+        saveConfig(selectedConfigName)
+    end
 end)
 
 local rageTimeLabel = Instance.new("TextLabel")
@@ -1252,7 +1250,9 @@ local function setRagebotAttackTime(val)
     env.Config.RagebotAttackTime = num
     rageTimeBox.Text = tostring(num)
     rageTimeLabel.Text = "Time Ragebot (0.1 - 5): " .. tostring(num)
-    saveConfig(selectedConfigName)
+    if selectedConfigName ~= "" then
+        saveConfig(selectedConfigName)
+    end
 end
 
 rageTimeBox.FocusLost:Connect(function()
@@ -1326,7 +1326,9 @@ local function setTimeInVoid(val)
     env.Config.TimeInVoid = num
     timeVoidBox.Text = tostring(num)
     timeVoidLabel.Text = "Time in Void (0.1 - 5): " .. tostring(num)
-    saveConfig(selectedConfigName)
+    if selectedConfigName ~= "" then
+        saveConfig(selectedConfigName)
+    end
 end
 
 timeVoidBox.FocusLost:Connect(function()
@@ -1360,7 +1362,9 @@ aaModeBtn.MouseButton1Click:Connect(function()
     local chosenMode = aaModes[currentAaIndex]
     env.Config.AntiAimMode = chosenMode
     aaModeBtn.Text = "Anti-Aim Mode: " .. chosenMode
-    saveConfig(selectedConfigName)
+    if selectedConfigName ~= "" then
+        saveConfig(selectedConfigName)
+    end
 end)
 
 underRef = addToggle(tabRage, "Underground", env.Config.UndergroundEnabled, function(val)
@@ -1392,7 +1396,9 @@ playerSectionLabel.Parent = tabPlayer
 thirdPersonRef = addToggle(tabPlayer, "Third Person", env.Config.ThirdPersonEnabled, function(val)
     env.Config.ThirdPersonEnabled = val
     applyThirdPerson(val)
-    saveConfig(selectedConfigName)
+    if selectedConfigName ~= "" then
+        saveConfig(selectedConfigName)
+    end
 end, "ThirdPersonEnabled")
 
 local emoteSectionLabel = Instance.new("TextLabel")
@@ -1470,12 +1476,16 @@ fontBtn.MouseButton1Click:Connect(function()
     local chosenFont = fontList[currentFontIndex]
     applyStatusFont(chosenFont)
     fontBtn.Text = "Status Font: " .. chosenFont
-    saveConfig(selectedConfigName)
+    if selectedConfigName ~= "" then
+        saveConfig(selectedConfigName)
+    end
 end)
 
 chinaRef = addToggle(tabVisuals, "China Hat", env.ChinaHatSettings.enabled, function(val)
     applyChinaHat(val)
-    saveConfig(selectedConfigName)
+    if selectedConfigName ~= "" then
+        saveConfig(selectedConfigName)
+    end
 end, "ChinaHatEnabled")
 
 -- ==================== SEKCJA SETTINGS (CONFIG LIST SYSTEM) ====================
@@ -1492,7 +1502,7 @@ cfgTitleLabel.Parent = tabSettings
 local selectedCfgStatus = Instance.new("TextLabel")
 selectedCfgStatus.Size = UDim2.new(1, -8, 0, 20)
 selectedCfgStatus.BackgroundTransparency = 1
-selectedCfgStatus.Text = "Wybrany CFG: " .. selectedConfigName
+selectedCfgStatus.Text = "Wybrany CFG: brak"
 selectedCfgStatus.TextColor3 = Color3.fromRGB(220, 220, 230)
 selectedCfgStatus.Font = Enum.Font.GothamMedium
 selectedCfgStatus.TextSize = 12
@@ -1504,9 +1514,9 @@ local cfgNameBox = Instance.new("TextBox")
 cfgNameBox.Size = UDim2.new(1, -8, 0, 34)
 cfgNameBox.BackgroundColor3 = Color3.fromRGB(22, 22, 28)
 cfgNameBox.TextColor3 = Color3.fromRGB(255, 255, 255)
-cfgNameBox.PlaceholderText = "Nazwa configu (np. RageCfg)..."
+cfgNameBox.PlaceholderText = "Wpisz nazwę nowego CFG..."
 cfgNameBox.PlaceholderColor3 = Color3.fromRGB(120, 120, 130)
-cfgNameBox.Text = selectedConfigName
+cfgNameBox.Text = ""
 cfgNameBox.Font = Enum.Font.GothamMedium
 cfgNameBox.TextSize = 12
 cfgNameBox.ClearTextOnFocus = false
@@ -1553,12 +1563,25 @@ end)
 
 local function refreshConfigListUI()
     for _, child in ipairs(cfgListFrame:GetChildren()) do
-        if child:IsA("TextButton") then
+        if child:IsA("TextButton") or child:IsA("TextLabel") then
             child:Destroy()
         end
     end
 
     local configs = listAllConfigs()
+    if #configs == 0 then
+        local emptyLabel = Instance.new("TextLabel")
+        emptyLabel.Size = UDim2.new(1, -6, 0, 28)
+        emptyLabel.BackgroundTransparency = 1
+        emptyLabel.TextColor3 = Color3.fromRGB(130, 130, 145)
+        emptyLabel.Text = "Brak zapisanych CFG"
+        emptyLabel.Font = Enum.Font.GothamMedium
+        emptyLabel.TextSize = 11
+        emptyLabel.ZIndex = 104
+        emptyLabel.Parent = cfgListFrame
+        return
+    end
+
     for _, cfgName in ipairs(configs) do
         local isSelected = (cfgName == selectedConfigName)
         local itemBtn = Instance.new("TextButton")
@@ -1588,6 +1611,10 @@ end
 
 local function loadConfigByName(cfgName)
     local name = sanitizeCfgName(cfgName or selectedConfigName)
+    if name == "" then
+        selectedCfgStatus.Text = "Wybierz lub wpisz nazwę CFG"
+        return
+    end
     selectedConfigName = name
     cfgNameBox.Text = name
 
@@ -1638,10 +1665,6 @@ local function loadConfigByName(cfgName)
     if statusRef then statusRef.SetState(env.Config.RagebotStatusEnabled) end
     if chinaRef then chinaRef.SetState(env.Config.ChinaHatEnabled) end
 
-    for _, reg in pairs(toggleRegistry) do
-        if reg.RefreshBindBadge then reg.RefreshBindBadge() end
-    end
-
     currentAaIndex = table.find(aaModes, env.Config.AntiAimMode) or 1
     aaModeBtn.Text = "Anti-Aim Mode: " .. aaModes[currentAaIndex]
 
@@ -1669,6 +1692,10 @@ end)
 
 addButton(tabSettings, "💾 Zapisz / Utwórz CFG", function()
     local targetName = sanitizeCfgName(cfgNameBox.Text ~= "" and cfgNameBox.Text or selectedConfigName)
+    if targetName == "" then
+        selectedCfgStatus.Text = "Wpisz najpierw nazwę CFG!"
+        return
+    end
     saveConfig(targetName)
     cfgNameBox.Text = targetName
     selectedCfgStatus.Text = "Zapisano CFG: " .. targetName
@@ -1677,23 +1704,20 @@ end)
 
 addButton(tabSettings, "🔄 Odśwież listę CFG", function()
     refreshConfigListUI()
-    selectedCfgStatus.Text = "Lista odświeżona (" .. selectedConfigName .. ")"
+    selectedCfgStatus.Text = selectedConfigName ~= "" and ("Wybrany CFG: " .. selectedConfigName) or "Wybrany CFG: brak"
 end)
 
 addButton(tabSettings, "🗑️ Usuń wybrany CFG", function()
     local targetName = sanitizeCfgName(cfgNameBox.Text ~= "" and cfgNameBox.Text or selectedConfigName)
+    if targetName == "" then return end
     deleteConfig(targetName)
     local remaining = listAllConfigs()
-    selectedConfigName = remaining[1] or "RageCfg"
+    selectedConfigName = remaining[1] or ""
     cfgNameBox.Text = selectedConfigName
-    selectedCfgStatus.Text = "Usunięto CFG: " .. targetName
+    selectedCfgStatus.Text = selectedConfigName ~= "" and ("Wybrany CFG: " .. selectedConfigName) or "Wybrany CFG: brak"
     refreshConfigListUI()
 end)
 
--- Tworzymy domyślny wpis RageCfg na starcie jeśli lista jest pusta, żeby było od razu widać przykład
-if not env.MemoryConfigs["RageCfg"] then
-    saveConfig("RageCfg")
-end
 refreshConfigListUI()
 
 -- ==================== LOGIKA GRY ====================
@@ -2053,4 +2077,4 @@ runS.RenderStepped:Connect(function()
     end)
 end)
 
-print("YorozLua Hub - Full PC + Mobile Support + Config List załadowany!")
+print("YorozLua Hub - Full PC + Mobile Support + Clean Config List + RMB Keybind załadowany!")
