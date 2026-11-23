@@ -1,4 +1,4 @@
--- [[ YorozLua - Rivals Hub (Full PC + Mobile Support | Clean Config List + RMB Keybind + Smooth Drag) ]] --
+-- [[ YorozLua - Rivals Hub (Full PC + Mobile Support | Clean Config List + Starter Pack Cfg + Fixed CFG Load + RMB Keybind + Smooth Drag + CFG Animations Save) ]] --
 
 local safeCloneRef = (typeof(cloneref) == "function") and cloneref or function(obj) return obj end
 local env = (typeof(getgenv) == "function") and getgenv() or _G
@@ -17,9 +17,12 @@ if not lplr then
     lplr = plrs.LocalPlayer
 end
 
--- ==================== SYSTEM KONFIGURACJI (CFG LIST) ====================
+-- ==================== SYSTEM KONFIGURACJI (USER CFG + STARTER PACK CFG) ====================
 local CFG_DIR = "yorozlua/rivals/cfgs"
 local selectedConfigName = ""
+local selectedStarterPackName = "Rage StarterPack"
+local isSelectedFromStarterPack = false
+local selectedAnimId = nil
 env.MemoryConfigs = env.MemoryConfigs or {}
 env.MemoryConfigs["settings"] = nil
 env.MemoryConfigs["RageCfg"] = nil
@@ -56,6 +59,7 @@ env.Config = env.Config or {
     FireRate = 0.0005,
     WeaponSlot = "Primary",
     EmoteID = 83194012641579,
+    SavedAnimations = {},
     StopOnMove = false,
     FadeIn = 0.1,
     FadeOut = 0.1,
@@ -81,12 +85,36 @@ end
 if env.Config.ChinaHatEnabled == nil then
     env.Config.ChinaHatEnabled = false
 end
+if type(env.Config.SavedAnimations) ~= "table" then
+    env.Config.SavedAnimations = {}
+end
 env.Config.MaxDistanceFromTarget = math.huge
 env.Config.Keybinds = env.Config.Keybinds or {}
 
 env.ChinaHatSettings = env.ChinaHatSettings or {
     enabled = env.Config.ChinaHatEnabled,
     hatColor = Color3.fromRGB(255, 105, 180),
+}
+
+local StarterPackConfigs = {
+    ["Rage StarterPack"] = {
+        Enabled = true,
+        RagebotEnabled = true,
+        RagebotStatusEnabled = true,
+        VoidspamEnabled = false,
+        AntiAimEnabled = true,
+        AntiAimMode = "Right 90°",
+        UndergroundEnabled = false,
+        TriggerbotEnabled = false,
+        WeaponSlot = "Primary",
+        RagebotAttackTime = 0.25,
+        TimeInVoid = 0.5,
+        MaxDistanceFromTarget = "INF",
+    },
+}
+
+local starterPackOrder = {
+    "Rage StarterPack",
 }
 
 local underRef, thirdPersonRef, voidspamRef, statusRef, aaRef, chinaRef, triggersRef, rageRef
@@ -96,9 +124,20 @@ local aaJitterFlip = false
 local toggleRegistry = {}
 local waitingKeybindFor = nil
 local keybindPopup = nil
+local refreshAnimationListUI = nil
+local animStatusLabel = nil
+local selectedCfgStatus = nil
+
+local function setAnimStatus(msg, isError)
+    if animStatusLabel then
+        animStatusLabel.Text = msg
+        animStatusLabel.TextColor3 = isError and Color3.fromRGB(255, 110, 110) or Color3.fromRGB(0, 220, 255)
+    end
+end
 
 local function sanitizeCfgName(rawName)
-    return tostring(rawName or ""):gsub("%.json$", ""):gsub("[^%w_%-]", "")
+    local cleaned = tostring(rawName or ""):gsub("%.json$", ""):gsub("[^%w_%-]", "")
+    return cleaned
 end
 
 local function getCfgFilePath(cfgName)
@@ -115,16 +154,46 @@ local function ensureCfgFolders()
     end)
 end
 
+local function normalizeAnimList(rawList)
+    local out = {}
+    local seen = {}
+    if type(rawList) == "table" then
+        for _, v in ipairs(rawList) do
+            local num = math.floor(tonumber(v) or 0)
+            if num > 0 and not seen[num] then
+                seen[num] = true
+                table.insert(out, num)
+            end
+        end
+    end
+    return out
+end
+
+local function deepCopyTable(tbl)
+    if type(tbl) ~= "table" then return tbl end
+    local copy = {}
+    for k, v in pairs(tbl) do
+        copy[k] = deepCopyTable(v)
+    end
+    return copy
+end
+
 local function buildSerializableConfig()
     local copy = {}
     for k, v in pairs(env.Config) do
         if k == "MaxDistanceFromTarget" then
             copy[k] = "INF"
+        elseif k == "SavedAnimations" then
+            copy[k] = normalizeAnimList(v)
+        elseif type(v) == "table" then
+            copy[k] = deepCopyTable(v)
         else
             copy[k] = v
         end
     end
     copy.ChinaHatEnabled = env.ChinaHatSettings.enabled
+    copy.RagebotEnabled = env.Config.RagebotEnabled and true or false
+    copy.Enabled = (env.Config.RagebotEnabled or env.Config.Enabled) and true or false
     return copy
 end
 
@@ -132,6 +201,8 @@ local function saveConfig(cfgName)
     local name = sanitizeCfgName(cfgName or selectedConfigName)
     if name == "" then return false end
     selectedConfigName = name
+    isSelectedFromStarterPack = false
+    env.Config.SavedAnimations = normalizeAnimList(env.Config.SavedAnimations)
 
     local payload = buildSerializableConfig()
     local okJson, json = pcall(function()
@@ -147,6 +218,62 @@ local function saveConfig(cfgName)
         writefile(getCfgFilePath(name), json)
     end)
     return true
+end
+
+local function saveAnimationIdToCfg(animId)
+    local num = math.floor(tonumber(animId) or 0)
+    if num <= 0 then return false end
+
+    env.Config.SavedAnimations = normalizeAnimList(env.Config.SavedAnimations)
+    local exists = false
+    for _, existing in ipairs(env.Config.SavedAnimations) do
+        if existing == num then
+            exists = true
+            break
+        end
+    end
+    if not exists then
+        table.insert(env.Config.SavedAnimations, num)
+    end
+
+    selectedAnimId = num
+    env.Config.EmoteID = num
+
+    if not isSelectedFromStarterPack and selectedConfigName ~= "" then
+        saveConfig(selectedConfigName)
+        if selectedCfgStatus then
+            selectedCfgStatus.Text = "Zapisano ID " .. tostring(num) .. " w CFG: " .. selectedConfigName
+        end
+    end
+
+    if refreshAnimationListUI then
+        refreshAnimationListUI()
+    end
+    return true
+end
+
+local function removeAnimationIdFromCfg(animId)
+    local num = math.floor(tonumber(animId) or 0)
+    if num <= 0 then return end
+
+    local updated = {}
+    for _, existing in ipairs(normalizeAnimList(env.Config.SavedAnimations)) do
+        if existing ~= num then
+            table.insert(updated, existing)
+        end
+    end
+    env.Config.SavedAnimations = updated
+    if selectedAnimId == num then
+        selectedAnimId = updated[1]
+    end
+
+    if not isSelectedFromStarterPack and selectedConfigName ~= "" then
+        saveConfig(selectedConfigName)
+    end
+
+    if refreshAnimationListUI then
+        refreshAnimationListUI()
+    end
 end
 
 local function listAllConfigs()
@@ -198,12 +325,13 @@ end
 
 -- Funkcja China Hat
 local function applyChinaHat(state)
-    env.ChinaHatSettings.enabled = state
-    env.Config.ChinaHatEnabled = state
+    local boolState = state and true or false
+    env.ChinaHatSettings.enabled = boolState
+    env.Config.ChinaHatEnabled = boolState
     pcall(function()
         local character = lplr.Character
         if not character then return end
-        if not state then
+        if not boolState then
             local existingHat = character:FindFirstChild("ChinaHatPart")
             if existingHat then existingHat:Destroy() end
         else
@@ -277,28 +405,88 @@ runS.RenderStepped:Connect(function()
     end
 end)
 
--- Funkcja do odtwarzania animacji / tańców po ID
+-- Funkcja do odtwarzania animacji po ID + zapis w CFG
 local activeAnimationTrack = nil
-local function playCustomEmote(animId)
-    pcall(function()
-        local character = lplr.Character
-        if not character then return end
-        local humanoid = character:FindFirstChildOfClass("Humanoid")
-        if not humanoid then return end
-        local animator = humanoid:FindFirstChildOfClass("Animator") or Instance.new("Animator", humanoid)
+local disabledAnimateScript = nil
 
+local function stopCustomEmote()
+    pcall(function()
         if activeAnimationTrack then
-            activeAnimationTrack:Stop()
+            activeAnimationTrack:Stop(0.1)
+            activeAnimationTrack:Destroy()
+            activeAnimationTrack = nil
+        end
+        if disabledAnimateScript and disabledAnimateScript.Parent then
+            disabledAnimateScript.Disabled = false
+        end
+        disabledAnimateScript = nil
+    end)
+    setAnimStatus("Animacja zatrzymana", false)
+end
+
+local function playCustomEmote(animId)
+    local rawStr = tostring(animId or ""):match("%d+")
+    local numId = tonumber(rawStr)
+    if not numId or numId <= 0 then
+        setAnimStatus("Wpisz poprawne numeryczne ID!", true)
+        return false
+    end
+
+    numId = math.floor(numId)
+    saveAnimationIdToCfg(numId)
+
+    local character = lplr.Character
+    if not character then
+        setAnimStatus("Zapisano ID " .. tostring(numId) .. " (brak postaci)", false)
+        return false
+    end
+
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+    if not humanoid then
+        setAnimStatus("Zapisano ID " .. tostring(numId) .. " (brak Humanoida)", false)
+        return false
+    end
+
+    local ok = pcall(function()
+        if activeAnimationTrack then
+            activeAnimationTrack:Stop(0.05)
+            activeAnimationTrack:Destroy()
             activeAnimationTrack = nil
         end
 
-        local anim = Instance.new("Animation")
-        anim.AnimationId = "rbxassetid://" .. tostring(animId)
+        local animateScript = character:FindFirstChild("Animate")
+        if animateScript and animateScript:IsA("LocalScript") and not animateScript.Disabled then
+            disabledAnimateScript = animateScript
+            animateScript.Disabled = true
+        end
 
-        activeAnimationTrack = animator:LoadAnimation(anim)
-        activeAnimationTrack.Priority = Enum.AnimationPriority.Action
-        activeAnimationTrack:Play()
+        for _, track in ipairs(humanoid:GetPlayingAnimationTracks()) do
+            pcall(function() track:Stop(0.05) end)
+        end
+
+        local animator = humanoid:FindFirstChildOfClass("Animator")
+        if not animator then
+            animator = Instance.new("Animator")
+            animator.Parent = humanoid
+        end
+
+        local anim = Instance.new("Animation")
+        anim.AnimationId = "rbxassetid://" .. tostring(numId)
+
+        local track = animator:LoadAnimation(anim)
+        track.Priority = Enum.AnimationPriority.Action4
+        track.Looped = true
+        track:Play(0.1, 1, 1)
+        activeAnimationTrack = track
     end)
+
+    if ok and activeAnimationTrack then
+        setAnimStatus("ID " .. tostring(numId) .. " zapisane i odtwarzane", false)
+        return true
+    else
+        setAnimStatus("ID " .. tostring(numId) .. " zapisane (błąd odtwarzania)", true)
+        return false
+    end
 end
 
 -- Funkcja zarządzająca niewidzialnością postaci przy Ragebocie
@@ -357,12 +545,12 @@ local function getSlotNumber()
     return slots[env.Config.WeaponSlot] or 1
 end
 
--- Niezawodny drag dla PC (Mouse) i Mobile (Touch) z przeliczaniem na absolutne piksele
+-- Stabilny drag dla PC (Mouse) i Mobile (Touch) bez uciekania w górę
 local function makeDraggable(dragHandle, targetFrame)
     local dragging = false
     local activeInput = nil
     local dragStartPos = nil
-    local frameStartAbsPos = nil
+    local startPos = nil
 
     dragHandle.Active = true
 
@@ -371,32 +559,27 @@ local function makeDraggable(dragHandle, targetFrame)
             dragging = true
             activeInput = input
             dragStartPos = Vector2.new(input.Position.X, input.Position.Y)
-            frameStartAbsPos = targetFrame.AbsolutePosition
 
-            local parentGui = targetFrame.Parent
-            local anchorOffset = Vector2.new(
-                targetFrame.AnchorPoint.X * targetFrame.AbsoluteSize.X,
-                targetFrame.AnchorPoint.Y * targetFrame.AbsoluteSize.Y
-            )
-            local parentAbsPos = (parentGui and parentGui:IsA("GuiObject")) and parentGui.AbsolutePosition or Vector2.zero
-            local desiredAbsPos = frameStartAbsPos + anchorOffset - parentAbsPos
+            if targetFrame.AnchorPoint ~= Vector2.zero then
+                local absPos = targetFrame.AbsolutePosition
+                targetFrame.AnchorPoint = Vector2.zero
+                targetFrame.Position = UDim2.new(0, absPos.X, 0, absPos.Y)
+            end
 
-            targetFrame.AnchorPoint = Vector2.new(0, 0)
-            targetFrame.Position = UDim2.new(0, desiredAbsPos.X, 0, desiredAbsPos.Y)
-            frameStartAbsPos = desiredAbsPos
+            startPos = targetFrame.Position
         end
     end)
 
     UserInputService.InputChanged:Connect(function(input)
-        if dragging and input == activeInput and dragStartPos and frameStartAbsPos then
+        if dragging and input == activeInput and dragStartPos and startPos then
             if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
                 local currentPos = Vector2.new(input.Position.X, input.Position.Y)
                 local delta = currentPos - dragStartPos
                 targetFrame.Position = UDim2.new(
-                    0,
-                    frameStartAbsPos.X + delta.X,
-                    0,
-                    frameStartAbsPos.Y + delta.Y
+                    startPos.X.Scale,
+                    startPos.X.Offset + delta.X,
+                    startPos.Y.Scale,
+                    startPos.Y.Offset + delta.Y
                 )
             end
         end
@@ -579,7 +762,7 @@ mobileQuickBtn.InputBegan:Connect(function(input)
         local mode = entry.Mode or "Toggle"
         if mode == "Toggle" then
             reg.SetState(not reg.GetState())
-            if selectedConfigName ~= "" then
+            if not isSelectedFromStarterPack and selectedConfigName ~= "" then
                 saveConfig(selectedConfigName)
             end
         elseif mode == "Hold" or mode == "Always" then
@@ -833,7 +1016,7 @@ kpModeBtn.MouseButton1Click:Connect(function()
     end
     refreshMobileQuickButton()
     refreshKeybindPopup()
-    if selectedConfigName ~= "" then
+    if not isSelectedFromStarterPack and selectedConfigName ~= "" then
         saveConfig(selectedConfigName)
     end
 end)
@@ -859,7 +1042,7 @@ kpClearBtn.MouseButton1Click:Connect(function()
     waitingKeybindFor = nil
     refreshMobileQuickButton()
     refreshKeybindPopup()
-    if selectedConfigName ~= "" then
+    if not isSelectedFromStarterPack and selectedConfigName ~= "" then
         saveConfig(selectedConfigName)
     end
 end)
@@ -875,7 +1058,7 @@ UserInputService.InputBegan:Connect(function(input, gameProcessed)
             end
             waitingKeybindFor = nil
             refreshKeybindPopup()
-            if selectedConfigName ~= "" then
+            if not isSelectedFromStarterPack and selectedConfigName ~= "" then
                 saveConfig(selectedConfigName)
             end
         end
@@ -898,7 +1081,7 @@ UserInputService.InputBegan:Connect(function(input, gameProcessed)
                 local mode = entry.Mode or "Toggle"
                 if mode == "Toggle" then
                     reg.SetState(not reg.GetState())
-                    if selectedConfigName ~= "" then
+                    if not isSelectedFromStarterPack and selectedConfigName ~= "" then
                         saveConfig(selectedConfigName)
                     end
                 elseif mode == "Hold" then
@@ -1073,7 +1256,7 @@ local function addToggle(tab, text, defaultConfig, callback, optionKey)
     cCorner.CornerRadius = UDim.new(1, 0)
     cCorner.Parent = circle
 
-    local enabled = defaultConfig
+    local enabled = defaultConfig and true or false
 
     local function updateVisual(state)
         if state then
@@ -1088,7 +1271,7 @@ local function addToggle(tab, text, defaultConfig, callback, optionKey)
     end
 
     local function setStateInternal(state)
-        enabled = state
+        enabled = state and true or false
         updateVisual(enabled)
         callback(enabled)
         if quickBoundOptionKey == bindId then
@@ -1105,7 +1288,7 @@ local function addToggle(tab, text, defaultConfig, callback, optionKey)
         else
             setStateInternal(not enabled)
         end
-        if selectedConfigName ~= "" then
+        if not isSelectedFromStarterPack and selectedConfigName ~= "" then
             saveConfig(selectedConfigName)
         end
     end
@@ -1206,7 +1389,7 @@ weaponBtn.MouseButton1Click:Connect(function()
     local newSlot = slotsList[currentSlotIndex]
     env.Config.WeaponSlot = newSlot
     weaponBtn.Text = "Weapon: " .. newSlot
-    if selectedConfigName ~= "" then
+    if not isSelectedFromStarterPack and selectedConfigName ~= "" then
         saveConfig(selectedConfigName)
     end
 end)
@@ -1250,7 +1433,7 @@ local function setRagebotAttackTime(val)
     env.Config.RagebotAttackTime = num
     rageTimeBox.Text = tostring(num)
     rageTimeLabel.Text = "Time Ragebot (0.1 - 5): " .. tostring(num)
-    if selectedConfigName ~= "" then
+    if not isSelectedFromStarterPack and selectedConfigName ~= "" then
         saveConfig(selectedConfigName)
     end
 end
@@ -1326,7 +1509,7 @@ local function setTimeInVoid(val)
     env.Config.TimeInVoid = num
     timeVoidBox.Text = tostring(num)
     timeVoidLabel.Text = "Time in Void (0.1 - 5): " .. tostring(num)
-    if selectedConfigName ~= "" then
+    if not isSelectedFromStarterPack and selectedConfigName ~= "" then
         saveConfig(selectedConfigName)
     end
 end
@@ -1362,7 +1545,7 @@ aaModeBtn.MouseButton1Click:Connect(function()
     local chosenMode = aaModes[currentAaIndex]
     env.Config.AntiAimMode = chosenMode
     aaModeBtn.Text = "Anti-Aim Mode: " .. chosenMode
-    if selectedConfigName ~= "" then
+    if not isSelectedFromStarterPack and selectedConfigName ~= "" then
         saveConfig(selectedConfigName)
     end
 end)
@@ -1383,7 +1566,7 @@ triggersRef = addToggle(tabLegit, "Triggerbot", env.Config.TriggerbotEnabled, fu
     env.Config.TriggerbotEnabled = val
 end, "TriggerbotEnabled")
 
--- ==================== SEKCJA PLAYER & ANIMACJE ====================
+-- ==================== SEKCJA PLAYER & ZAPISYWANE ANIMACJE W CFG ====================
 local playerSectionLabel = Instance.new("TextLabel")
 playerSectionLabel.Size = UDim2.new(1, 0, 0, 20)
 playerSectionLabel.BackgroundTransparency = 1
@@ -1396,7 +1579,7 @@ playerSectionLabel.Parent = tabPlayer
 thirdPersonRef = addToggle(tabPlayer, "Third Person", env.Config.ThirdPersonEnabled, function(val)
     env.Config.ThirdPersonEnabled = val
     applyThirdPerson(val)
-    if selectedConfigName ~= "" then
+    if not isSelectedFromStarterPack and selectedConfigName ~= "" then
         saveConfig(selectedConfigName)
     end
 end, "ThirdPersonEnabled")
@@ -1404,34 +1587,22 @@ end, "ThirdPersonEnabled")
 local emoteSectionLabel = Instance.new("TextLabel")
 emoteSectionLabel.Size = UDim2.new(1, 0, 0, 20)
 emoteSectionLabel.BackgroundTransparency = 1
-emoteSectionLabel.Text = "--- Emotes & Animations ---"
+emoteSectionLabel.Text = "--- Custom Animation IDs (CFG) ---"
 emoteSectionLabel.TextColor3 = Color3.fromRGB(0, 220, 255)
 emoteSectionLabel.Font = Enum.Font.GothamBold
 emoteSectionLabel.TextSize = 12
 emoteSectionLabel.Parent = tabPlayer
 
-addButton(tabPlayer, "🕺 Taniec: Gangnam Style", function()
-    playCustomEmote(33380097)
-end)
-
-addButton(tabPlayer, "🌪️ Taniec: Tornado", function()
-    playCustomEmote(35767120)
-end)
-
-addButton(tabPlayer, "💃 Taniec: Line Dance", function()
-    playCustomEmote(318977779)
-end)
-
-addButton(tabPlayer, "🎸 Taniec: Air Guitar", function()
-    playCustomEmote(33380184)
-end)
-
-addButton(tabPlayer, "⏹️ Zatrzymaj Animację", function()
-    if activeAnimationTrack then
-        activeAnimationTrack:Stop()
-        activeAnimationTrack = nil
-    end
-end)
+animStatusLabel = Instance.new("TextLabel")
+animStatusLabel.Size = UDim2.new(1, -8, 0, 18)
+animStatusLabel.BackgroundTransparency = 1
+animStatusLabel.Text = "Wpisz ID i kliknij Odtwórz (zapisuje w CFG)"
+animStatusLabel.TextColor3 = Color3.fromRGB(160, 160, 175)
+animStatusLabel.Font = Enum.Font.GothamMedium
+animStatusLabel.TextSize = 11
+animStatusLabel.TextXAlignment = Enum.TextXAlignment.Left
+animStatusLabel.ZIndex = 103
+animStatusLabel.Parent = tabPlayer
 
 local animTextBox = Instance.new("TextBox")
 animTextBox.Size = UDim2.new(1, -8, 0, 36)
@@ -1442,18 +1613,119 @@ animTextBox.PlaceholderColor3 = Color3.fromRGB(120, 120, 130)
 animTextBox.Text = ""
 animTextBox.Font = Enum.Font.GothamMedium
 animTextBox.TextSize = 13
+animTextBox.ClearTextOnFocus = false
+animTextBox.ZIndex = 103
 animTextBox.Parent = tabPlayer
 
 local boxCorner = Instance.new("UICorner")
 boxCorner.CornerRadius = UDim.new(0, 6)
 boxCorner.Parent = animTextBox
 
-addButton(tabPlayer, "▶️ Odtwórz własną animację (z ID)", function()
-    local id = tonumber(animTextBox.Text)
-    if id then
-        playCustomEmote(id)
+addButton(tabPlayer, "▶️ Odtwórz i zapisz ID w CFG", function()
+    playCustomEmote(animTextBox.Text)
+end)
+
+animTextBox.FocusLost:Connect(function(enterPressed)
+    if enterPressed then
+        playCustomEmote(animTextBox.Text)
     end
 end)
+
+addButton(tabPlayer, "⏹️ Zatrzymaj animację", function()
+    stopCustomEmote()
+end)
+
+local animListFrame = Instance.new("ScrollingFrame")
+animListFrame.Size = UDim2.new(1, -8, 0, 104)
+animListFrame.BackgroundColor3 = Color3.fromRGB(20, 20, 26)
+animListFrame.BorderSizePixel = 0
+animListFrame.ScrollBarThickness = 3
+animListFrame.CanvasSize = UDim2.new(0, 0, 0, 0)
+animListFrame.ZIndex = 103
+animListFrame.Parent = tabPlayer
+
+local animListCorner = Instance.new("UICorner")
+animListCorner.CornerRadius = UDim.new(0, 6)
+animListCorner.Parent = animListFrame
+
+local animListStroke = Instance.new("UIStroke")
+animListStroke.Color = Color3.fromRGB(45, 45, 55)
+animListStroke.Thickness = 1
+animListStroke.Parent = animListFrame
+
+local animListLayout = Instance.new("UIListLayout")
+animListLayout.SortOrder = Enum.SortOrder.LayoutOrder
+animListLayout.Padding = UDim.new(0, 4)
+animListLayout.Parent = animListFrame
+
+local animListPadding = Instance.new("UIPadding")
+animListPadding.PaddingTop = UDim.new(0, 5)
+animListPadding.PaddingBottom = UDim.new(0, 5)
+animListPadding.PaddingLeft = UDim.new(0, 5)
+animListPadding.PaddingRight = UDim.new(0, 5)
+animListPadding.Parent = animListFrame
+
+animListLayout:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
+    animListFrame.CanvasSize = UDim2.new(0, 0, 0, animListLayout.AbsoluteContentSize.Y + 12)
+end)
+
+refreshAnimationListUI = function()
+    for _, child in ipairs(animListFrame:GetChildren()) do
+        if child:IsA("TextButton") or child:IsA("TextLabel") then
+            child:Destroy()
+        end
+    end
+
+    local list = normalizeAnimList(env.Config.SavedAnimations)
+    env.Config.SavedAnimations = list
+
+    if #list == 0 then
+        local emptyAnimLabel = Instance.new("TextLabel")
+        emptyAnimLabel.Size = UDim2.new(1, -6, 0, 28)
+        emptyAnimLabel.BackgroundTransparency = 1
+        emptyAnimLabel.TextColor3 = Color3.fromRGB(130, 130, 145)
+        emptyAnimLabel.Text = "Brak zapisanych ID w CFG"
+        emptyAnimLabel.Font = Enum.Font.GothamMedium
+        emptyAnimLabel.TextSize = 11
+        emptyAnimLabel.ZIndex = 104
+        emptyAnimLabel.Parent = animListFrame
+        return
+    end
+
+    for _, numId in ipairs(list) do
+        local isSelected = (selectedAnimId == numId)
+        local itemBtn = Instance.new("TextButton")
+        itemBtn.Size = UDim2.new(1, -6, 0, 28)
+        itemBtn.BackgroundColor3 = isSelected and Color3.fromRGB(0, 140, 175) or Color3.fromRGB(28, 28, 36)
+        itemBtn.TextColor3 = isSelected and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(210, 210, 220)
+        itemBtn.Text = (isSelected and "  ▶ ID: " or "  • ID: ") .. tostring(numId)
+        itemBtn.Font = isSelected and Enum.Font.GothamBold or Enum.Font.GothamMedium
+        itemBtn.TextSize = 12
+        itemBtn.TextXAlignment = Enum.TextXAlignment.Left
+        itemBtn.AutoButtonColor = false
+        itemBtn.ZIndex = 104
+        itemBtn.Parent = animListFrame
+
+        local itemCorner = Instance.new("UICorner")
+        itemCorner.CornerRadius = UDim.new(0, 5)
+        itemCorner.Parent = itemBtn
+
+        itemBtn.MouseButton1Click:Connect(function()
+            selectedAnimId = numId
+            animTextBox.Text = tostring(numId)
+            playCustomEmote(numId)
+        end)
+    end
+end
+
+addButton(tabPlayer, "🗑️ Usuń wybrane ID z CFG", function()
+    local targetId = tonumber(tostring(animTextBox.Text or ""):match("%d+")) or selectedAnimId
+    if targetId then
+        removeAnimationIdFromCfg(targetId)
+    end
+end)
+
+refreshAnimationListUI()
 
 -- ==================== SEKCJA HUD ====================
 local hudSectionLabel = Instance.new("TextLabel")
@@ -1476,19 +1748,19 @@ fontBtn.MouseButton1Click:Connect(function()
     local chosenFont = fontList[currentFontIndex]
     applyStatusFont(chosenFont)
     fontBtn.Text = "Status Font: " .. chosenFont
-    if selectedConfigName ~= "" then
+    if not isSelectedFromStarterPack and selectedConfigName ~= "" then
         saveConfig(selectedConfigName)
     end
 end)
 
 chinaRef = addToggle(tabVisuals, "China Hat", env.ChinaHatSettings.enabled, function(val)
     applyChinaHat(val)
-    if selectedConfigName ~= "" then
+    if not isSelectedFromStarterPack and selectedConfigName ~= "" then
         saveConfig(selectedConfigName)
     end
 end, "ChinaHatEnabled")
 
--- ==================== SEKCJA SETTINGS (CONFIG LIST SYSTEM) ====================
+-- ==================== SEKCJA SETTINGS (CONFIG LIST + STARTER PACK CFG) ====================
 local cfgTitleLabel = Instance.new("TextLabel")
 cfgTitleLabel.Size = UDim2.new(1, -8, 0, 20)
 cfgTitleLabel.BackgroundTransparency = 1
@@ -1499,7 +1771,7 @@ cfgTitleLabel.TextSize = 12
 cfgTitleLabel.ZIndex = 103
 cfgTitleLabel.Parent = tabSettings
 
-local selectedCfgStatus = Instance.new("TextLabel")
+selectedCfgStatus = Instance.new("TextLabel")
 selectedCfgStatus.Size = UDim2.new(1, -8, 0, 20)
 selectedCfgStatus.BackgroundTransparency = 1
 selectedCfgStatus.Text = "Wybrany CFG: brak"
@@ -1528,7 +1800,7 @@ cfgBoxCorner.CornerRadius = UDim.new(0, 6)
 cfgBoxCorner.Parent = cfgNameBox
 
 local cfgListFrame = Instance.new("ScrollingFrame")
-cfgListFrame.Size = UDim2.new(1, -8, 0, 115)
+cfgListFrame.Size = UDim2.new(1, -8, 0, 105)
 cfgListFrame.BackgroundColor3 = Color3.fromRGB(20, 20, 26)
 cfgListFrame.BorderSizePixel = 0
 cfgListFrame.ScrollBarThickness = 3
@@ -1561,6 +1833,8 @@ cfgListLayout:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
     cfgListFrame.CanvasSize = UDim2.new(0, 0, 0, cfgListLayout.AbsoluteContentSize.Y + 12)
 end)
 
+local refreshStarterPackListUI = nil
+
 local function refreshConfigListUI()
     for _, child in ipairs(cfgListFrame:GetChildren()) do
         if child:IsA("TextButton") or child:IsA("TextLabel") then
@@ -1583,7 +1857,7 @@ local function refreshConfigListUI()
     end
 
     for _, cfgName in ipairs(configs) do
-        local isSelected = (cfgName == selectedConfigName)
+        local isSelected = (not isSelectedFromStarterPack) and (cfgName == selectedConfigName)
         local itemBtn = Instance.new("TextButton")
         itemBtn.Size = UDim2.new(1, -6, 0, 28)
         itemBtn.BackgroundColor3 = isSelected and Color3.fromRGB(0, 140, 175) or Color3.fromRGB(28, 28, 36)
@@ -1601,11 +1875,83 @@ local function refreshConfigListUI()
         itemCorner.Parent = itemBtn
 
         itemBtn.MouseButton1Click:Connect(function()
+            isSelectedFromStarterPack = false
             selectedConfigName = cfgName
             cfgNameBox.Text = cfgName
             selectedCfgStatus.Text = "Wybrany CFG: " .. selectedConfigName
             refreshConfigListUI()
+            if refreshStarterPackListUI then refreshStarterPackListUI() end
         end)
+    end
+end
+
+local function applyConfigTableToState(data, labelText)
+    if type(data) ~= "table" then return end
+
+    for k, v in pairs(data) do
+        if k == "MaxDistanceFromTarget" or v == "INF" then
+            env.Config.MaxDistanceFromTarget = math.huge
+        elseif k == "SavedAnimations" then
+            env.Config.SavedAnimations = normalizeAnimList(v)
+        elseif k == "Keybinds" and type(v) == "table" then
+            env.Config.Keybinds = deepCopyTable(v)
+        else
+            env.Config[k] = v
+        end
+    end
+
+    env.Config.MaxDistanceFromTarget = math.huge
+    env.Config.Keybinds = env.Config.Keybinds or {}
+    env.Config.SavedAnimations = normalizeAnimList(env.Config.SavedAnimations)
+
+    local rageState = (env.Config.RagebotEnabled == true) or (data.RagebotEnabled == true)
+    local voidspamState = (env.Config.VoidspamEnabled == true)
+    local aaState = (env.Config.AntiAimEnabled == true)
+    local underState = (env.Config.UndergroundEnabled == true)
+    local triggerState = (env.Config.TriggerbotEnabled == true)
+    local tpState = (env.Config.ThirdPersonEnabled == true)
+    local statusState = (env.Config.RagebotStatusEnabled == true)
+    local chinaState = (env.Config.ChinaHatEnabled == true)
+
+    env.Config.RagebotEnabled = rageState
+    env.Config.Enabled = rageState or (env.Config.Enabled == true)
+
+    if triggersRef then triggersRef.SetState(triggerState) end
+    if rageRef then rageRef.SetState(rageState) end
+    if voidspamRef then voidspamRef.SetState(voidspamState) end
+    if aaRef then aaRef.SetState(aaState) end
+    if underRef then underRef.SetState(underState) end
+    if thirdPersonRef then thirdPersonRef.SetState(tpState) end
+    if statusRef then statusRef.SetState(statusState) end
+    if chinaRef then chinaRef.SetState(chinaState) end
+
+    rageSettingsFrame.Visible = rageState
+
+    currentAaIndex = table.find(aaModes, env.Config.AntiAimMode) or 1
+    aaModeBtn.Text = "Anti-Aim Mode: " .. aaModes[currentAaIndex]
+
+    currentFontIndex = table.find(fontList, env.Config.StatusFont) or 1
+    applyStatusFont(fontList[currentFontIndex])
+    fontBtn.Text = "Status Font: " .. fontList[currentFontIndex]
+
+    setTimeInVoid(env.Config.TimeInVoid)
+    setRagebotAttackTime(env.Config.RagebotAttackTime)
+
+    currentSlotIndex = table.find(slotsList, env.Config.WeaponSlot) or 1
+    weaponBtn.Text = "Weapon: " .. env.Config.WeaponSlot
+
+    selectedAnimId = env.Config.SavedAnimations[1]
+    if refreshAnimationListUI then
+        refreshAnimationListUI()
+    end
+
+    updateVoidspamVisibility()
+    updateRagebotStatusHUD()
+    refreshMobileQuickButton()
+    refreshConfigListUI()
+    if refreshStarterPackListUI then refreshStarterPackListUI() end
+    if labelText and selectedCfgStatus then
+        selectedCfgStatus.Text = labelText
     end
 end
 
@@ -1615,6 +1961,7 @@ local function loadConfigByName(cfgName)
         selectedCfgStatus.Text = "Wybierz lub wpisz nazwę CFG"
         return
     end
+    isSelectedFromStarterPack = false
     selectedConfigName = name
     cfgNameBox.Text = name
 
@@ -1645,44 +1992,25 @@ local function loadConfigByName(cfgName)
         return
     end
 
-    for k, v in pairs(data) do
-        if k == "MaxDistanceFromTarget" or v == "INF" then
-            env.Config.MaxDistanceFromTarget = math.huge
-        elseif env.Config[k] ~= nil then
-            env.Config[k] = v
-        end
+    applyConfigTableToState(data, "Załadowano CFG: " .. name .. " (" .. tostring(#env.Config.SavedAnimations) .. " ID)")
+end
+
+local function loadStarterPackConfig(packName)
+    local chosen = StarterPackConfigs[packName] and packName or "Rage StarterPack"
+    local preset = StarterPackConfigs[chosen]
+    if not preset then return end
+
+    selectedStarterPackName = chosen
+    isSelectedFromStarterPack = true
+
+    local merged = deepCopyTable(env.Config)
+    for k, v in pairs(preset) do
+        merged[k] = v
     end
+    merged.Enabled = true
+    merged.RagebotEnabled = true
 
-    env.Config.MaxDistanceFromTarget = math.huge
-    env.Config.Keybinds = env.Config.Keybinds or {}
-
-    if triggersRef then triggersRef.SetState(env.Config.TriggerbotEnabled) end
-    if rageRef then rageRef.SetState(env.Config.RagebotEnabled) end
-    if voidspamRef then voidspamRef.SetState(env.Config.VoidspamEnabled) end
-    if aaRef then aaRef.SetState(env.Config.AntiAimEnabled) end
-    if underRef then underRef.SetState(env.Config.UndergroundEnabled) end
-    if thirdPersonRef then thirdPersonRef.SetState(env.Config.ThirdPersonEnabled) end
-    if statusRef then statusRef.SetState(env.Config.RagebotStatusEnabled) end
-    if chinaRef then chinaRef.SetState(env.Config.ChinaHatEnabled) end
-
-    currentAaIndex = table.find(aaModes, env.Config.AntiAimMode) or 1
-    aaModeBtn.Text = "Anti-Aim Mode: " .. aaModes[currentAaIndex]
-
-    currentFontIndex = table.find(fontList, env.Config.StatusFont) or 1
-    applyStatusFont(fontList[currentFontIndex])
-    fontBtn.Text = "Status Font: " .. fontList[currentFontIndex]
-
-    setTimeInVoid(env.Config.TimeInVoid)
-    setRagebotAttackTime(env.Config.RagebotAttackTime)
-
-    currentSlotIndex = table.find(slotsList, env.Config.WeaponSlot) or 1
-    weaponBtn.Text = "Weapon: " .. env.Config.WeaponSlot
-
-    updateVoidspamVisibility()
-    updateRagebotStatusHUD()
-    refreshMobileQuickButton()
-    refreshConfigListUI()
-    selectedCfgStatus.Text = "Załadowano CFG: " .. name
+    applyConfigTableToState(merged, "Starter Pack: " .. chosen .. " (Ragebot ON)")
 end
 
 addButton(tabSettings, "📂 Załaduj wybrany CFG", function()
@@ -1698,16 +2026,24 @@ addButton(tabSettings, "💾 Zapisz / Utwórz CFG", function()
     end
     saveConfig(targetName)
     cfgNameBox.Text = targetName
-    selectedCfgStatus.Text = "Zapisano CFG: " .. targetName
+    selectedCfgStatus.Text = "Zapisano CFG: " .. targetName .. " (" .. tostring(#env.Config.SavedAnimations) .. " ID)"
     refreshConfigListUI()
+    if refreshStarterPackListUI then refreshStarterPackListUI() end
 end)
 
 addButton(tabSettings, "🔄 Odśwież listę CFG", function()
     refreshConfigListUI()
-    selectedCfgStatus.Text = selectedConfigName ~= "" and ("Wybrany CFG: " .. selectedConfigName) or "Wybrany CFG: brak"
+    if refreshStarterPackListUI then refreshStarterPackListUI() end
+    selectedCfgStatus.Text = isSelectedFromStarterPack
+        and ("Starter Pack: " .. selectedStarterPackName)
+        or (selectedConfigName ~= "" and ("Wybrany CFG: " .. selectedConfigName) or "Wybrany CFG: brak")
 end)
 
 addButton(tabSettings, "🗑️ Usuń wybrany CFG", function()
+    if isSelectedFromStarterPack then
+        selectedCfgStatus.Text = "Starter Pack Cfg nie można usuwać!"
+        return
+    end
     local targetName = sanitizeCfgName(cfgNameBox.Text ~= "" and cfgNameBox.Text or selectedConfigName)
     if targetName == "" then return end
     deleteConfig(targetName)
@@ -1718,7 +2054,101 @@ addButton(tabSettings, "🗑️ Usuń wybrany CFG", function()
     refreshConfigListUI()
 end)
 
+-- ==================== SEKCJA STARTER PACK CFG (READ-ONLY) ====================
+local starterTitleLabel = Instance.new("TextLabel")
+starterTitleLabel.Size = UDim2.new(1, -8, 0, 20)
+starterTitleLabel.BackgroundTransparency = 1
+starterTitleLabel.Text = "--- Starter Pack Cfg (Read-Only) ---"
+starterTitleLabel.TextColor3 = Color3.fromRGB(255, 165, 50)
+starterTitleLabel.Font = Enum.Font.GothamBold
+starterTitleLabel.TextSize = 12
+starterTitleLabel.ZIndex = 103
+starterTitleLabel.Parent = tabSettings
+
+local starterInfoLabel = Instance.new("TextLabel")
+starterInfoLabel.Size = UDim2.new(1, -8, 0, 18)
+starterInfoLabel.BackgroundTransparency = 1
+starterInfoLabel.Text = "Gotowe presety (brak zapisu i dodawania nowych)"
+starterInfoLabel.TextColor3 = Color3.fromRGB(150, 150, 165)
+starterInfoLabel.Font = Enum.Font.GothamMedium
+starterInfoLabel.TextSize = 11
+starterInfoLabel.TextXAlignment = Enum.TextXAlignment.Left
+starterInfoLabel.ZIndex = 103
+starterInfoLabel.Parent = tabSettings
+
+local starterListFrame = Instance.new("ScrollingFrame")
+starterListFrame.Size = UDim2.new(1, -8, 0, 68)
+starterListFrame.BackgroundColor3 = Color3.fromRGB(20, 20, 26)
+starterListFrame.BorderSizePixel = 0
+starterListFrame.ScrollBarThickness = 3
+starterListFrame.CanvasSize = UDim2.new(0, 0, 0, 0)
+starterListFrame.ZIndex = 103
+starterListFrame.Parent = tabSettings
+
+local starterCorner = Instance.new("UICorner")
+starterCorner.CornerRadius = UDim.new(0, 6)
+starterCorner.Parent = starterListFrame
+
+local starterStroke = Instance.new("UIStroke")
+starterStroke.Color = Color3.fromRGB(55, 48, 38)
+starterStroke.Thickness = 1
+starterStroke.Parent = starterListFrame
+
+local starterLayout = Instance.new("UIListLayout")
+starterLayout.SortOrder = Enum.SortOrder.LayoutOrder
+starterLayout.Padding = UDim.new(0, 4)
+starterLayout.Parent = starterListFrame
+
+local starterPadding = Instance.new("UIPadding")
+starterPadding.PaddingTop = UDim.new(0, 5)
+starterPadding.PaddingBottom = UDim.new(0, 5)
+starterPadding.PaddingLeft = UDim.new(0, 5)
+starterPadding.PaddingRight = UDim.new(0, 5)
+starterPadding.Parent = starterListFrame
+
+starterLayout:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
+    starterListFrame.CanvasSize = UDim2.new(0, 0, 0, starterLayout.AbsoluteContentSize.Y + 12)
+end)
+
+refreshStarterPackListUI = function()
+    for _, child in ipairs(starterListFrame:GetChildren()) do
+        if child:IsA("TextButton") then
+            child:Destroy()
+        end
+    end
+
+    for _, packName in ipairs(starterPackOrder) do
+        local isSelected = isSelectedFromStarterPack and (selectedStarterPackName == packName)
+        local btn = Instance.new("TextButton")
+        btn.Size = UDim2.new(1, -6, 0, 28)
+        btn.BackgroundColor3 = isSelected and Color3.fromRGB(185, 110, 25) or Color3.fromRGB(30, 28, 24)
+        btn.TextColor3 = isSelected and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(240, 200, 140)
+        btn.Text = (isSelected and "  ▶ " or "  ⚡ ") .. packName .. " [Ragebot]"
+        btn.Font = isSelected and Enum.Font.GothamBold or Enum.Font.GothamMedium
+        btn.TextSize = 12
+        btn.TextXAlignment = Enum.TextXAlignment.Left
+        btn.AutoButtonColor = false
+        btn.ZIndex = 104
+        btn.Parent = starterListFrame
+
+        local itemCorner = Instance.new("UICorner")
+        itemCorner.CornerRadius = UDim.new(0, 5)
+        itemCorner.Parent = btn
+
+        btn.MouseButton1Click:Connect(function()
+            loadStarterPackConfig(packName)
+        end)
+    end
+end
+
+local loadStarterBtn = addButton(tabSettings, "⚡ Załaduj Starter Pack Cfg", function()
+    loadStarterPackConfig(selectedStarterPackName or "Rage StarterPack")
+end)
+loadStarterBtn.BackgroundColor3 = Color3.fromRGB(42, 34, 24)
+loadStarterBtn.TextColor3 = Color3.fromRGB(255, 180, 75)
+
 refreshConfigListUI()
+refreshStarterPackListUI()
 
 -- ==================== LOGIKA GRY ====================
 local function handleDangerousItems()
@@ -1792,6 +2222,8 @@ end)
 
 lplr.CharacterAdded:Connect(function(newChar)
     character = newChar
+    activeAnimationTrack = nil
+    disabledAnimateScript = nil
     task.spawn(function()
         humanoidRootPart = newChar:FindFirstChild("HumanoidRootPart") or newChar:WaitForChild("HumanoidRootPart", 15)
         if env.Config.RagebotEnabled then
@@ -2077,4 +2509,4 @@ runS.RenderStepped:Connect(function()
     end)
 end)
 
-print("YorozLua Hub - Full PC + Mobile Support + Clean Config List + RMB Keybind załadowany!")
+print("YorozLua Hub - Full PC + Mobile Support + Clean Config List + Starter Pack Cfg + Fixed CFG Load + RMB Keybind + Smooth Drag + CFG Animations Save załadowany!")
